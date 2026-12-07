@@ -1,0 +1,43 @@
+﻿Hybrid 11 — DirectStorage
+La lectura desde caché reutiliza un buffer privado por trabajador, con un límite de 1 MiB de capacidad retenida. Los registros más grandes usan memoria temporal independiente. El CRC, la clave y la ruta se verifican antes de publicar los bytes. Las lecturas fallidas vuelven a la descompresión habitual. Se conservan el formato y la identidad de caché y las opciones de Hybrid 10. Cambio activo al iniciar.
+Regresión de código: 437 pruebas aprobadas, 0 fallos, 30 omitidas. SHA256 de bin/larp.exe: B0AFF4C48E848B602F84888B33B708BDD0D546DC867A59586699CD7C39490FCA.
+Relectura secuencial con un trabajador, sobre los 6,786 registros del índice local: 743,550,976 bytes verificados en cada pasada. Con el buffer descartado en cada solicitud se contaron 6,786 llamadas al allocator; con reutilización, 112. Ambas cifras se repitieron alternando el orden. No es una medición de FPS ni de la frecuencia de aciertos durante el juego.
+Referencia de gameplay: el usuario completó el prólogo con buena fluidez en Hybrid 10. Hybrid 11 queda pendiente de validación en juego.
+Copia local: desde dist-hybrid-11 ejecutar series-s.cmd. Paquete portable limpio: extraer en una carpeta nueva y ejecutar configure.cmd para preparar la instalación y los runtimes propios.
+Para reproducir la compilación, usar el procedimiento de Hybrid 10 más abajo con el código de este ZIP. Los launchers solo-driver y solo-best-fit comparan las opciones previas; el cambio de DirectStorage está en todos los perfiles de Hybrid 11. Conservar dist-hybrid-10 para comparar la fase 11 aisladamente usando el mismo recorrido, partida y estado de caché.
+
+Hybrid 10. Compilación local en Windows x64
+Requisitos: PowerShell 5.1, MSVC con Windows SDK y DXC, Rust 1.98.1 para x86_64-pc-windows-msvc.
+Desde la carpeta que contiene build.ps1:
+
+$env:RUSTUP_TOOLCHAIN = '1.98.1-x86_64-pc-windows-msvc'
+Push-Location .\larp-src
+cargo fetch --locked
+if ($LASTEXITCODE) { throw 'Fallo al preparar dependencias' }
+cargo test --locked --offline --release --workspace -- --test-threads=1
+if ($LASTEXITCODE) { throw 'Fallo en pruebas' }
+Pop-Location
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -OutDir .\dist-local -SkipGpuFixer
+if ($LASTEXITCODE) { throw 'Fallo en compilación' }
+Copy-Item .\launchers\*.cmd .\dist-local
+Get-FileHash .\dist-local\bin\larp.exe
+Ejecutar configure.cmd en dist-local para seleccionar la instalación propia del juego y preparar los runtimes. El paquete fuente usa configuración genérica. El laboratorio local conserva la configuración de la máquina.
+
+Cambios encima de Hybrid 07
+08. BCPack reutiliza hasta 1 MiB de registros por hilo. CNF 1.2.3 (eb85fe3) usa hasta 8 MiB. Se conserva la implementación AVX2 de la híbrida. Peticiones mayores usan memoria temporal. La prueba cubre los seis formatos, memoria con contenido anterior y recuperación tras un stream truncado.
+09. Adaptación de Driver Cache Trim de RicerBoy/DILIH 1.2.3. Por defecto hace cinco escaneos separados 60 segundos y evita repetir recortes por presión. LARP_DRIVER_CACHE_LIMIT=0 recupera Hybrid 07. Un LARP_DRIVER_CACHE_PRESSURE_MB positivo explícito conserva la vigilancia continua. LARP_DRIVER_CACHE_TRIM=0 sigue apagando todo el escaneo.
+10. Best-fit para asignaciones en pools, adaptado de lowtidev/Lowtide v1.0.1, commit 5d09e6a1aa10af6efedf1174e6a5eb4c601c0170. LARP_TEXHEAP_FIT=0 recupera la estrategia previa. Conserva los bloques de 32 MiB en la ruta de poca VRAM, los heaps de reserva y la política de crecimiento de la híbrida.
+Base: LARP CNF 1.2.3 y DelusionFix 1.6.0. Las licencias y avisos originales acompañan a las fuentes. Fuentes de referencia:
+https://github.com/larpcity/larp/tree/v1.2.3
+https://github.com/DelusionalWizard/DelusionFix/tree/v1.6.0
+https://github.com/RicerBoy/DropItLikeItsHot/releases/tag/v1.2.3
+https://github.com/lowtidev/Lowtide/releases/tag/v1.0.1
+
+Launchers y comparación
+series-s.cmd usa ambos cambios nuevos por defecto. serie-s-control.cmd recupera los dos comportamientos de Hybrid 07 y mantiene BCPack 08. Los launchers solo-driver y solo-best-fit permiten aislar cada cambio. Comparar la misma ruta en Series S, 1080p, 30 FPS base, mismas opciones DLSS/FG, con cachés equivalentes y alternando el orden. Registrar P95/P99, tirones de más de 100/250 ms y máximos de RAM/VRAM. Revisar audio, agua, sombras, reflejos y streaming. No cambiar F16 entre esas mediciones.
+serie-s-f16.cmd y serie-s-memory-saver.cmd permiten probar por separado opciones anteriores sobre Hybrid 10. Cambiar F16 altera la identidad del traductor y puede requerir recompilación masiva. Hacer copia de la caché antes de esa prueba. Estos launchers heredan las demás variables del proceso de quien los ejecuta.
+
+Investigación pendiente
+WC_KEEP en DILIH retiene hasta 64 MiB por defecto y puede evitar un commit en la reasignación. Una página retenida puede contener bytes del usuario anterior. Antes de integrarlo, verificar la inicialización exigida por el guest y cuantificar el tiempo dedicado a commit y decommit.
+DSTORAGE_HIT_DIRECT de DILIH solo usa lectura directa en buffers transitorios propios. En la híbrida un buffer cuyo trabajo termina en error llega a landed con success=false. Antes de portarlo, probar error de CRC, lectura parcial seguida de fallo de fallback, solicitudes solapadas y cancelación. La fase 06 libera el cargo después de execute y conserva el destino hasta landed; el scratch retenido es memoria adicional por trabajador.
+Lowtide también separa pools de texturas inactivas y cambia la residencia de heaps completos. Esa ruta requiere seguir los usos GPU y las lecturas tardías que motivaron los heaps de reserva de la híbrida. Solo se ha incorporado su estrategia best-fit.
