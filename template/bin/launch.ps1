@@ -41,10 +41,6 @@ $absent = @(Get-LibrarySets | Where-Object { @(Get-MissingFiles $bin $_).Count }
 $runtime = @(Get-RuntimeLibrarySets | ForEach-Object { Get-MissingFiles $bin $_ })
 if ($runtime.Count) { Write-Warning "Runtime files missing: $($runtime -join ', '). Run configure.cmd to install them." }
 if ($owned.Count) { $env:LARP_OWNED = ($owned | ForEach-Object { $Addons[$_].id }) -join ',' }
-# The bundled binding file is a fallback; an existing controls.ini still takes precedence.
-$bindings = Join-Path $here 'bindings.ini'
-if (Test-Path $bindings) { $env:LARP_MNK_BINDINGS = $bindings }
-
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play.log'

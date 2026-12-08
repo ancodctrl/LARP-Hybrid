@@ -12,9 +12,10 @@
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
 
+use std::cell::RefCell;
 use std::fmt;
 
-// shortcut: x86_64 only, like the rest of the workspace (rust-toolchain.toml); gate it if another target is ever built.
+#[cfg(target_arch = "x86_64")]
 mod avx2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,17 +38,22 @@ const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
 const ROUND_BYTES: usize = 8;
 
+fn decode_lanes(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], records: &mut [u8]) -> Result<(), Error> {
+    #[cfg(target_arch = "x86_64")]
+    if avx2::on() {
+        return avx2::lanes(t, widths, per, blocks, src, records);
+    }
+    let mut next = src.iter().copied();
+    lanes(t, widths, per, blocks, |_| next.next(), records)
+}
+
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 3] = [
-    include_bytes!("bcpack.rs"),
-    include_bytes!("bcpack/avx2.rs"),
-    BUILTIN,
-];
+pub const IDENTITY: [&[u8]; 3] = [include_bytes!("bcpack.rs"), include_bytes!("bcpack/avx2.rs"), BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -94,6 +100,8 @@ struct Bc7Ix {
 
 /// The format's constant tables.
 pub struct Tables {
+    #[cfg(target_arch = "x86_64")]
+    models: Box<[avx2::ModelTable; MODELS]>,
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
@@ -103,8 +111,6 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
-    /// The same per model in one block, for the AVX2 lanes.
-    models: Box<[avx2::ModelTable; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -187,7 +193,6 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
-        let models = avx2::models(&freq, &start);
         let rank1 = r.bytes();
         let rank3a = r.bytes();
         let rank3c = r.bytes();
@@ -271,8 +276,9 @@ impl Tables {
             freq,
             start,
             bucket,
+            #[cfg(target_arch = "x86_64")]
+            models: avx2::models(&freq, &start),
             recip,
-            models,
             rank1,
             rank3a,
             rank3c,
@@ -296,32 +302,10 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
-/// Which lanes [`decode`] runs, for the log: `AVX2` where the CPU has it,
-/// else (or with `LARP_BCPACK_SCALAR=1`) `scalar`.
-pub fn lanes_in_use() -> &'static str {
-    if avx2::on() { "AVX2" } else { "scalar" }
-}
+const MAX_RETAINED_RECORDS: usize = 8 << 20;
 
-// Keep common requests local to a decoder thread. Oversize requests use a
-// temporary allocation so a single large texture cannot pin its scratch.
-const MAX_RECORD_SCRATCH: usize = 1 << 20;
 thread_local! {
-    static RECORD_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn with_records<T>(len: usize, run: impl FnOnce(&mut [u8]) -> T) -> T {
-    if len > MAX_RECORD_SCRATCH {
-        return run(&mut vec![0; len]);
-    }
-    RECORD_SCRATCH.with_borrow_mut(|records| {
-        // Grow without doubling beyond the retention limit. Both lane
-        // decoders overwrite every record byte before returning success.
-        if records.len() < len {
-            records.reserve_exact(len - records.len());
-            records.resize(len, 0);
-        }
-        run(&mut records[..len])
-    })
+    static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -346,25 +330,29 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let len = blocks.checked_mul(stride).ok_or(Error("record buffer too large"))?;
-    with_records(len, |records| {
-        if avx2::on() {
-            avx2::lanes(tables, widths, per, blocks, src, records)?;
-        } else {
-            let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), records)?;
+    RECORDS.with(|scratch| {
+        let mut records = scratch.borrow_mut();
+        // lanes writes every symbol before a record is consumed, including after a failed decode.
+        records.resize(blocks * stride, 0);
+        let res = (|| {
+            decode_lanes(tables, widths, per, blocks, src, &mut records)?;
+            let records = records.chunks_exact(stride);
+            let out = dst.chunks_exact_mut(block);
+            let t = tables;
+            match bc {
+                1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+                4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+                5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+                6 => bc6(records, out, &t.bc6),
+                _ => bc7(records, out, t),
+            }
+        })();
+        if records.capacity() > MAX_RETAINED_RECORDS {
+            records.clear();
+            records.shrink_to(MAX_RETAINED_RECORDS);
         }
-        let records = records.chunks_exact(stride);
-        let out = dst.chunks_exact_mut(block);
-        let t = tables;
-        match bc {
-            1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-            3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-            4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-            5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-            6 => bc6(records, out, &t.bc6),
-            _ => bc7(records, out, t),
-        }
+        res
     })
 }
 
@@ -1254,25 +1242,15 @@ mod tests {
             Tables::parse_with(BUILTIN, true).unwrap(),
         );
         for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
-            assert!(
-                ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15],
-                "entry {k}: {:?}",
-                ix.ix
-            );
+            assert!(ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15], "entry {k}: {:?}", ix.ix);
             if k > 0 {
                 let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
                 assert_eq!(ix.ix[0][0], widths, "entry {k}");
             }
-            assert_eq!(
-                ix.ix.as_flattened()[1..],
-                was.ix.as_flattened()[..31],
-                "entry {k}"
-            );
+            assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
     }
 
-    /// Tables we made: uniform models, identity ranks, a BC7 code per mode,
-    /// empty dictionaries.
     fn tables() -> Vec<u8> {
         let mut t = Vec::new();
         for m in 0..MODELS {
@@ -1296,8 +1274,6 @@ mod tests {
         t
     }
 
-    /// A lane's symbols as one fragment: uniform model, rANS from 2^24, no
-    /// reset, so the lane keeps 2^24 when it ends.
     fn fragment(width: u8, symbols: &[u8]) -> Vec<u8> {
         let f = 1u32 << (15 - width);
         let mut x = LOW;
@@ -1328,9 +1304,6 @@ mod tests {
         out
     }
 
-    /// Interleaves per-lane fragments the way the decoder takes bytes. A lane
-    /// that has finished still asks: a filler fragment (two payload bytes)
-    /// brings its state to 2^24 with a byte latched, which parks it for good.
     fn stream(t: &Tables, widths: &[u8], per: usize, records: &[Vec<u8>]) -> Vec<u8> {
         let stride = widths.len() * per;
         let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
@@ -1358,8 +1331,6 @@ mod tests {
         out
     }
 
-    /// One rANS decode as first written: scan for the bucket, divide for the
-    /// symbol, rebuild its frequency and start from the symbol.
     fn reference_decode(t: &Tables, model: u8, x: u32) -> (u8, u32) {
         let (freq, start) = (&t.freq[usize::from(model)], &t.start[usize::from(model)]);
         let slot = x & 0xffff;
@@ -1545,38 +1516,36 @@ mod tests {
     ];
 
     #[test]
-    fn scratch_reuses_storage_after_corruption_and_skips_large_requests() {
-        let t = Tables::parse(&tables()).unwrap();
+    fn reused_records_match_fresh_records_after_a_short_stream() {
+        let tables = Tables::parse_with(&tables(), false).unwrap();
         for (bc, widths, per) in LAYOUTS {
-            let mut records = random_records(widths, per, 17, bc == 7);
-            if bc == 6 {
-                for record in &mut records {
-                    record[30] %= 14;
-                }
-            }
-            let src = stream(&t, widths, per, &records);
-            let mut expected = vec![0; 17 * if matches!(bc, 1 | 4) { 8 } else { 16 }];
-            RECORD_SCRATCH.with_borrow_mut(|v| *v = Vec::new());
-            let baseline = decode(bc, &src, &mut expected, &t);
-            assert!(baseline.is_ok(), "BC{bc}: {baseline:?}");
-            let ptr = RECORD_SCRATCH.with_borrow_mut(|v| { v.fill(0xa5); v.as_ptr() });
-            let mut actual = vec![0; expected.len()];
-            assert!(decode(bc, &[], &mut actual, &t).is_err());
-            assert_eq!(decode(bc, &src, &mut actual, &t), baseline);
-            assert_eq!(actual, expected);
-            with_records(MAX_RECORD_SCRATCH + 1, |v| assert_eq!(v.len(), MAX_RECORD_SCRATCH + 1));
-            RECORD_SCRATCH.with_borrow(|v| {
-                assert_eq!(v.as_ptr(), ptr);
-                assert!(v.capacity() <= MAX_RECORD_SCRATCH);
-            });
+            let records = vec![vec![0; widths.len() * per]; 16];
+            let src = stream(&tables, widths, per, &records);
+            let mut expected = vec![0; 16 * if matches!(bc, 1 | 4) { 8 } else { 16 }];
+            RECORDS.with_borrow_mut(Vec::clear);
+            decode(bc, &src, &mut expected, &tables).unwrap();
+            RECORDS.with_borrow_mut(|records| records.fill(0xa5));
+            let mut actual = vec![0x5a; expected.len()];
+            assert!(decode(bc, &[], &mut actual, &tables).is_err());
+            decode(bc, &src, &mut actual, &tables).unwrap();
+            assert_eq!(actual, expected, "BC{bc}");
         }
     }
 
-    /// The AVX2 lanes give what the scalar lanes give, result and every
-    /// record byte, on every layout in our tables and the shipped ones:
-    /// valid streams (all model shapes, short and long fragments, resets),
-    /// the uniform-model ones, and the same with flipped bits, cut short,
-    /// or noise.
+    #[test]
+    fn decode_reuses_thread_local_scratch() {
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+        let src = [0u8; 4096];
+        let mut dst = vec![0u8; 16 * 16];
+        // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
+        let _ = decode(7, &src, &mut dst, &tables);
+        let cap_first = RECORDS.with(|s| s.borrow().capacity());
+        assert!(cap_first >= 16 * 32);
+        let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
+        let cap_second = RECORDS.with(|s| s.borrow().capacity());
+        assert_eq!(cap_second, cap_first);
+    }
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_lanes_are_the_scalar_lanes() {
         if !std::is_x86_feature_detected!("avx2") {
@@ -1628,55 +1597,5 @@ mod tests {
         }
         // Both outcomes were exercised.
         assert!(errors > 0 && errors < runs, "{errors} errors in {runs}");
-    }
-
-    /// Scalar against AVX2 lanes on synthetic streams (no game data):
-    /// `cargo test --release -p larp-formats bcpack_avx2_speedup -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "benchmark"]
-    fn bcpack_avx2_speedup() {
-        assert!(std::is_x86_feature_detected!("avx2"));
-        let mut rng = Rng(0x1234_5678_9abc_def1);
-        let shipped = Tables::builtin().unwrap();
-        let uniform = Tables::parse(&tables()).unwrap();
-        let (mut all_scalar, mut all_avx2) = (0.0, 0.0);
-        for (name, t) in [("shipped", &shipped), ("uniform", &uniform)] {
-            for (bc, widths, per) in LAYOUTS {
-                let blocks = 1 << 14;
-                let src = if name == "uniform" {
-                    stream(t, widths, per, &random_records(widths, per, blocks, false))
-                } else {
-                    random_stream(t, widths, per, blocks, bc == 7, &mut rng).0
-                };
-                let mut out = vec![0u8; blocks * widths.len() * per];
-                let runs = 40;
-                let mut time = |f: &mut dyn FnMut(&mut [u8])| {
-                    let mut best = f64::MAX;
-                    for _ in 0..runs {
-                        let started = std::time::Instant::now();
-                        f(std::hint::black_box(&mut out));
-                        best = best.min(started.elapsed().as_secs_f64());
-                    }
-                    best
-                };
-                let scalar = time(&mut |o| {
-                    let mut next = std::hint::black_box(&src).iter().copied();
-                    lanes(t, widths, per, blocks, |_| next.next(), o).unwrap();
-                });
-                let fast = time(&mut |o| {
-                    avx2::lanes(t, widths, per, blocks, std::hint::black_box(&src), o).unwrap()
-                });
-                all_scalar += scalar;
-                all_avx2 += fast;
-                println!(
-                    "BC{bc} {name}: {blocks} blocks, {} input bytes; lanes scalar {:.1} ns/block, AVX2 {:.1} ns/block, {:.2}x",
-                    src.len(),
-                    scalar * 1e9 / blocks as f64,
-                    fast * 1e9 / blocks as f64,
-                    scalar / fast
-                );
-            }
-        }
-        println!("all layouts: {:.2}x", all_scalar / all_avx2);
     }
 }

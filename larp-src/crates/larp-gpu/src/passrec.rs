@@ -581,16 +581,13 @@ pub(crate) struct Token {
 
 /// The texture a view shows: the title's resource and whether it is
 /// unordered access.
-fn texture_of(view: &View) -> Option<(usize, bool, Option<Arc<()>>)> {
+fn texture_of(view: &View) -> Option<(usize, bool)> {
     let placed = crate::descriptor::host::placed_texture(view);
-    let (view, pin) = match &placed {
-        Some((view, pin)) => (view, pin.clone()),
-        None => (view, None),
-    };
+    let view = placed.as_ref().unwrap_or(view);
     let texture = |r: &usize| crate::resource::buffer_bytes(*r as This).is_none();
     match view {
-        View::Shader(r, _) if texture(r) => Some((*r, false, pin)),
-        View::Unordered(r, _, _) if texture(r) => Some((*r, true, pin)),
+        View::Shader(r, _) if texture(r) => Some((*r, false)),
+        View::Unordered(r, _, _) if texture(r) => Some((*r, true)),
         _ => None,
     }
 }
@@ -674,7 +671,7 @@ pub(crate) fn before(
         }
         if waited {
             // The copies' reads done before the execution may write the bytes.
-            crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
         }
         if textures {
             let mut inputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)> = Vec::new();
@@ -682,7 +679,7 @@ pub(crate) fn before(
                 list.iter().any(|t| Arc::ptr_eq(&t.0, tex))
             };
             for n in &named {
-                let Some((resource, uav, _pin)) = texture_of(&n.view) else { continue };
+                let Some((resource, uav)) = texture_of(&n.view) else { continue };
                 let Some(tex) = host_texture(resource, uav) else { continue };
                 let place = format!("{} t{}+{} {}", n.stage, n.slot, n.entry, if uav { "uav" } else { "srv" });
                 if !named_twice(&inputs, &tex) {

@@ -82,6 +82,16 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
 static const UINT64 SMALL_MOST = 128 << 10;
 
+// DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return device->GetResourceAllocationInfo(0, 1, desc);
+#else
+    D3D12_RESOURCE_ALLOCATION_INFO info;
+    return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
+#endif
+}
+
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
 // must. Not for a target (the host allows those only the default) nor a texture of several samples.
@@ -94,7 +104,7 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = device->GetResourceAllocationInfo(0, 1, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -159,7 +169,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
@@ -184,25 +194,15 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     *taken = own.Stats.AllocationBytes;
 }
 
-// The pools' heaps: their count and bytes (a pass over them, for a line said now and then), and how
-// many of them are empty and kept. What `larp_d3d12ma_bytes` counts beyond these bytes is in heaps
-// of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes, UINT64* spare) {
+// The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
+// `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
     *count = 0;
     *bytes = 0;
-    *spare = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
         D3D12MA::Statistics s = {};
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
-        *spare += pool->GetEmptyBlockCount();
     }
-}
-
-// How many empty heaps each pool keeps instead of giving them back to the driver (the number is
-// `crate::cardmem`'s word); the empty heaps of a pool past `count` go back now. A heap given back
-// the moment it empties had a late read of the title's land in its range.
-extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
-    for (D3D12MA::Pool* pool : heaps->pools) pool->SetSpareBlocks(static_cast<size_t>(count));
 }

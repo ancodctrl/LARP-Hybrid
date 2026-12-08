@@ -102,6 +102,40 @@ const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 
+/// FSR's optional automatic exposure adjustment.
+const AUTO_EXPOSURE: u32 = 1 << 5;
+
+static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
+static PRE_EXPOSURE: OnceLock<Option<f32>> = OnceLock::new();
+
+fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn without_auto_exposure() -> bool {
+    *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
+        parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref())
+    })
+}
+
+fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+fn pre_exposure_override() -> Option<f32> {
+    *PRE_EXPOSURE
+        .get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
+}
+
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
 static PREPARED: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
 
@@ -144,24 +178,8 @@ pub fn version(library: ffx::Library) -> Option<String> {
 struct Runtime {
     /// The runtime that made it.
     library: ffx::Library,
-    /// Creation key for reuse across title frame resets.
-    flags: u32,
-    max_render: [u32; 2],
-    max_upscale: [u32; 2],
-    title_version: Option<u32>,
-    /// Force `reset = 1` on the first dispatch after adopting from cache.
-    reset_next: AtomicBool,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
-}
-
-/// 1-slot reusable FidelityFX upscaler runtime cache across frame resets.
-static CACHED_RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
-
-/// Frees any cached FidelityFX upscaler runtime (e.g. when switching to DLSS).
-pub(crate) fn clear_cache() {
-    let old = CACHED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).take();
-    drop(old);
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -185,16 +203,6 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
-}
-
-impl Drop for Context {
-    fn drop(&mut self) {
-        if let Some(rt) = self.runtime.take() {
-            rt.reset_next.store(true, Relaxed);
-            let old = CACHED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).replace(rt);
-            drop(old);
-        }
-    }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -267,31 +275,17 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
-    // Reuse a cached runtime when the title recreates an identical context on
-    // frame reset; drop any mismatched cached runtime before creating a new
-    // one to avoid 2x peak VRAM overlap.
-    {
-        let mut cache = CACHED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rt) = cache.take() {
-            if rt.library == library
-                && rt.flags == title.flags
-                && rt.max_render == title.max_render
-                && rt.max_upscale == title.max_upscale
-                && rt.title_version == version
-            {
-                return (Context { runtime: Some(rt) }, ffx::OK);
-            }
-            drop(cache);
-            drop(rt);
-        }
-    }
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags: title.flags,
+        flags: if library == ffx::Library::Amd && without_auto_exposure() {
+            title.flags & !AUTO_EXPOSURE
+        } else {
+            title.flags
+        },
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -315,7 +309,14 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(library, &mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{:#x}", create.flags),
+        title_flags = format_args!("{:#x}", title.flags),
+        auto_exposure = create.flags & AUTO_EXPOSURE != 0,
+        pre_exposure = if library == ffx::Library::Amd {
+            pre_exposure_override()
+        } else {
+            None
+        },
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
@@ -323,20 +324,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (
-        Context {
-            runtime: Some(Arc::new(Runtime {
-                library,
-                flags: title.flags,
-                max_render: title.max_render,
-                max_upscale: title.max_upscale,
-                title_version: version,
-                reset_next: AtomicBool::new(false),
-                context: Mutex::new(context),
-            })),
-        },
-        ffx::OK,
-    )
+    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -420,6 +408,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
+        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -455,8 +445,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            if runtime.reset_next.swap(false, Relaxed) {
-                d.reset = 1;
+            if runtime.library == ffx::Library::Amd {
+                if let Some(pre_exposure) = pre_exposure_override() {
+                    d.pre_exposure = pre_exposure;
+                }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
@@ -530,4 +522,34 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_pre_exposure, parse_without_auto_exposure};
+
+    #[test]
+    fn auto_exposure_override_only_disables_explicitly() {
+        assert!(!parse_without_auto_exposure(None));
+        assert!(!parse_without_auto_exposure(Some("1")));
+        assert!(!parse_without_auto_exposure(Some("on")));
+        assert!(!parse_without_auto_exposure(Some(" true ")));
+        assert!(parse_without_auto_exposure(Some("0")));
+        assert!(parse_without_auto_exposure(Some(" off ")));
+        assert!(parse_without_auto_exposure(Some("FALSE")));
+        assert!(parse_without_auto_exposure(Some("no")));
+    }
+
+    #[test]
+    fn pre_exposure_override_accepts_only_positive_finite_floats() {
+        assert_eq!(parse_pre_exposure(None), None);
+        assert_eq!(parse_pre_exposure(Some("0.25")), Some(0.25));
+        assert_eq!(parse_pre_exposure(Some(" 1.0 ")), Some(1.0));
+        assert_eq!(parse_pre_exposure(Some("0")), None);
+        assert_eq!(parse_pre_exposure(Some("-0.25")), None);
+        assert_eq!(parse_pre_exposure(Some("NaN")), None);
+        assert_eq!(parse_pre_exposure(Some("inf")), None);
+        assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
 }

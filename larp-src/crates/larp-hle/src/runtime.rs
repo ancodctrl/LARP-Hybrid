@@ -12,6 +12,13 @@ pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
 }
 
+pub fn main_image() -> Option<usize> {
+    match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
+        0 => None,
+        base => Some(base),
+    }
+}
+
 /// The `SizeOfImage` of the image mapped at `base`.
 pub(crate) fn image_size(base: usize) -> usize {
     // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and the
@@ -19,13 +26,6 @@ pub(crate) fn image_size(base: usize) -> usize {
     unsafe {
         let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
         ((nt + 0x50) as *const u32).read_unaligned() as usize
-    }
-}
-
-pub fn main_image() -> Option<usize> {
-    match MAIN_IMAGE_BASE.load(Ordering::Acquire) {
-        0 => None,
-        base => Some(base),
     }
 }
 

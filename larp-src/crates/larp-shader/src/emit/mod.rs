@@ -106,7 +106,6 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
-mod f16native;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -124,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min_wave};
+pub use lower::{host_uses_wave32, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -173,114 +172,6 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
     })
-}
-
-/// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
-/// `host::on_wine` tells: the AMD switches below were measured on Windows only.
-fn on_wine() -> bool {
-    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WINE.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-            // SAFETY: plain lookups in ntdll, always loaded.
-            unsafe {
-                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    })
-}
-
-/// AMD's PCI vendor id.
-const AMD: u32 = 0x1002;
-
-/// The host GPU's PCI vendor id (0x1002 AMD, 0x10DE NVIDIA, 0x8086 Intel; 0 not known): set by
-/// `larp-gpu` when the host device is made, before the first translation.
-static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// Tells the translator the host GPU's PCI vendor id, for the AMD switches below.
-pub fn set_host_vendor(id: u32) {
-    HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The default of a switch for AMD's D3D12 shader compiler: what is asked (`1` / `0`), else on
-/// where the host GPU is AMD's on Windows (never measured under vkd3d-proton), off elsewhere.
-fn amd_default(asked: Option<bool>, vendor: u32, wine: bool) -> bool {
-    asked.unwrap_or(vendor == AMD && !wine)
-}
-
-/// A switch for AMD's compiler ([`amd_default`]); `asked` keeps what the environment says.
-fn amd_switch(asked: &std::sync::OnceLock<Option<bool>>, name: &str) -> bool {
-    let asked = *asked.get_or_init(|| match std::env::var(name).ok().as_deref().map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    amd_default(asked, HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine())
-}
-
-/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
-/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
-/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
-/// already does, instead of returning from the program at the latch. That return inside each
-/// loop made AMD's compiler keep the values of the whole program live through its loops
-/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
-/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
-/// AMD cards on Windows (measured on an RX 7900 XT; [`amd_default`]); `0` / `1` say
-/// otherwise. Part of the translation: the shader cache keys on it ([`crate::SWITCHES`], and
-/// its value as this host takes it). Ported from cool_fox 6becc5fc2 (homie amd-test ca64b8f7f).
-pub fn loop_exit() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    amd_switch(&ASKED, "LARP_LOOP_EXIT")
-}
-
-/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
-/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
-/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
-/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
-/// Exact: no instruction moves. On by default on AMD cards on Windows (measured on an RX
-/// 7900 XT; [`amd_default`]); `0` / `1` say otherwise. Part of the translation: the shader
-/// cache keys on it. Ported from cool_fox 1e316adbe (homie amd-test ca64b8f7f).
-pub fn join_edges() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    amd_switch(&ASKED, "LARP_JOIN_EDGES")
-}
-
-/// `LARP_MAD64_CARRY_DWORDS`: the carry out of `v_mad_u64_u32` (`r < c` unsigned, `r` the low
-/// 64 bits of `a * b + c`) compared dword by dword, high first. As one 64-bit compare AMD's
-/// D3D12 compiler answered wrong where the addend shares a register with the second factor
-/// (124 of 324 cases on an RX 7900 XT; WARP is right either way). Exact on every host; on by
-/// default on AMD cards ([`amd_default`]). Ported from DILIH 79c0c93f9.
-pub fn mad64_carry_dwords() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    amd_switch(&ASKED, "LARP_MAD64_CARRY_DWORDS")
-}
-
-/// `LARP_BVH_FENCES`: in the console's ray-tracing structure builder (the programs that read a
-/// spilled user-data table, `crate::spill::is_spilled`), a device memory fence before each
-/// buffer or global atomic, so the node writes before it are seen by other groups first. On by
-/// default on AMD cards ([`amd_default`]; Belobug's AMD fork 72e748ea, Darner
-/// `builder_fences`, homie amd-test 63a8adf4b).
-pub fn bvh_fences() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    amd_switch(&ASKED, "LARP_BVH_FENCES")
-}
-
-#[cfg(test)]
-#[test]
-fn amd_switches_default_on_amd_windows_only() {
-    assert!(amd_default(None, AMD, false));
-    assert!(!amd_default(None, AMD, true));
-    assert!(!amd_default(None, 0x10DE, false));
-    assert!(!amd_default(None, 0x8086, false));
-    assert!(!amd_default(None, 0, false));
-    assert!(amd_default(Some(true), 0x10DE, false));
-    assert!(!amd_default(Some(false), AMD, false));
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -449,19 +340,6 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     translate_built(&c, &native, &p)
-}
-
-/// [`translate`] as the retry after the host refused the program's pipeline: the same
-/// translation, bindings and all, without the `WaveSize` pin where every host wave has that
-/// size anyway ([`pin_droppable`]), so the pin cannot be what a driver refuses. The same
-/// bytes as [`translate`]'s where nothing is left out.
-pub fn translate_conservative(container: &[u8]) -> Result<HostShader, ShaderError> {
-    conservatively(|| translate(container))
-}
-
-/// Runs `f` (translations on this thread) as [`translate_conservative`] translates.
-pub fn conservatively<R>(f: impl FnOnce() -> R) -> R {
-    lower::with_unpinned(f)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -639,17 +517,15 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    let gone = by_hash::stripped_gone(c);
-    let loops_open = by_hash::loops_open(c);
-    ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
+    ir::with_gone(by_hash::stripped_gone(c), || {
+        match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
                 lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
             }
             r => r,
-        })
+        }
     })
 }
 
@@ -733,7 +609,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false);
+            let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -744,7 +620,7 @@ fn emit_forms(
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false));
+            let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -758,6 +634,9 @@ fn emit_forms(
                 }
             }
         }
+        // The form with every skip left out that the code after it cannot see
+        // ([`ir::without_skips`]): made where it is first tried (below), taken again last.
+        let mut deep = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -766,8 +645,8 @@ fn emit_forms(
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
-                let deep = form(ir::without_skips(p, true));
-                if let Some((p, st, io, res)) = &deep {
+                let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
+                if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
@@ -779,7 +658,7 @@ fn emit_forms(
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true));
+                    let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -837,7 +716,7 @@ fn emit_forms(
         // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
         // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
         // 32 lanes.
-        let deep = form(ir::without_skips(p, true));
+        let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
         let bases = [
             deep.as_ref().map(|f| &f.0),
             forms[1].as_ref().map(|f| &f.0),
@@ -845,7 +724,8 @@ fn emit_forms(
             Some(p),
         ];
         if let Some(base) = bases.into_iter().flatten().next() {
-            let again = widen(c, native, base, false);
+            let first = std::ptr::eq(base, p).then_some((st, io, res));
+            let again = widen(c, native, base, false, first);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -878,11 +758,17 @@ fn emit_forms(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, false);
+            let initial_needs = lower::take_needs();
+            let initial_wide = if initial_needs.is_empty() {
+                Vec::new()
+            } else {
+                lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
+            };
+            let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
             match again {
                 Ok(_) => again,
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
-                // rather than no translation; larp 1.2.0)
+                // rather than no translation)
                 Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
@@ -913,6 +799,12 @@ fn emit_forms(
     .map(|(shader, _)| shader)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -934,6 +826,21 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
+    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_with(c, native, p, per_lane_resources, Vec::new(), first)
+}
+
+/// [`widen`], with the branches of `initial_wide` wide from the first round on. `first`: the
+/// caller's structure, IO and resources of `p` (`structure(p)`, no branch wide), taken for the
+/// first round when it has none wide rather than made again.
+fn widen_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    initial_wide: Vec<usize>,
+    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -945,26 +852,34 @@ fn widen(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
     } else {
         None
     };
+    // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
+    let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
     loop {
-        let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
-        let tracked;
-        let res = match &per_lane {
-            Some(res) => res,
+        let (made_st, made_io, tracked);
+        let (st, io, res) = match first.take() {
+            Some(f) => f,
             None => {
-                tracked = resource::track(p, &native.layout, native.stage, Some(&st))?;
-                &tracked
+                made_st = structure::structure_wide(p, &wide)?;
+                made_io = io::raise(p, native)?;
+                let res = match &per_lane {
+                    Some(res) => res,
+                    None => {
+                        tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
+                        &tracked
+                    }
+                };
+                (&made_st, &made_io, res)
             }
         };
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, &io, res);
+        let r = emit_program(c, native, p, st, io, res);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -977,7 +892,7 @@ fn widen(
             // others run too (a thread that skipped the writer would hold another value):
             // refused otherwise.
             if lower::made_on() && r.is_ok() {
-                let escapes = lower::scalar_escapes(p, &st);
+                let escapes = lower::scalar_escapes(p, st);
                 if escapes.is_none_or(|e| !e.is_empty()) {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
@@ -985,14 +900,18 @@ fn widen(
                     });
                 }
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
+        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         wide.extend(more);

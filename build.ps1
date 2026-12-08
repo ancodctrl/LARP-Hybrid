@@ -46,7 +46,7 @@ New-Item -ItemType Directory -Force $OutDir, $bin | Out-Null
 foreach ($f in 'configure.cmd', 'series-s.cmd', 'series-x.cmd') {
     Copy-Item -LiteralPath (Join-Path $tpl $f) -Destination (Join-Path $OutDir $f) -Force
 }
-foreach ($f in 'options.ini', 'bindings.ini') {
+foreach ($f in 'options.ini', 'controls.example.ini') {
     $dst = Join-Path $OutDir $f
     if (-not (Test-Path -LiteralPath $dst)) {
         Copy-Item -LiteralPath (Join-Path $tpl $f) -Destination $dst
@@ -83,7 +83,7 @@ if (Test-Path -LiteralPath $shaderSrc) {
 Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination (Join-Path $OutDir 'LICENSE') -Force
 $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 $cpu = if ($NativeCpu) { 'native (build machine instruction set)' } else { 'portable' }
-@("DelusionFix (larp.exe) built locally from source on $stamp", "CPU code generation: $cpu") |
+@("LARP-Hybrid v13.0 (larp.exe) built locally from source on $stamp", "CPU code generation: $cpu") |
     Set-Content -LiteralPath (Join-Path $OutDir 'BUILD.txt') -Encoding UTF8
 
 Write-Host ''

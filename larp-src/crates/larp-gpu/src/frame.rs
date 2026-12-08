@@ -34,14 +34,6 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Don't shorten a frame-start interval to catch up after a late frame.
-/// From VIda-LARP (Zelbrad), via larp-frontier and CNF larp.
-fn even_pacing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_EVEN_PACING").is_some_and(|v| v == "1"))
-}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -73,15 +65,7 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
-    if even_pacing() {
-        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
     S_OK
-}
-
-/// The clock's interval now (a sixtieth before the title set one).
-fn clock_interval() -> Duration {
-    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -111,7 +95,7 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration) {
+fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -119,16 +103,17 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = c.interval;
+    let interval_ns = interval.as_nanos().max(1);
     let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
+        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
+    let at = u128::from(tick - c.first) * interval_ns;
     (
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+        interval,
     )
 }
-
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -144,9 +129,8 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let interval = clock_interval();
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
@@ -158,55 +142,17 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    let even = origin && limit >= interval && even_pacing();
-    let target = if even {
-        let target = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner())
-            .map_or_else(Instant::now, |begun| begun + interval);
-        wait = target.saturating_duration_since(Instant::now());
-        Some(target)
-    } else {
-        None
-    };
-    if !even && limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let precise_sleep = |dur: Duration| {
-        if dur.is_zero() {
-            return;
-        }
-        const SPIN_LEAD: Duration = Duration::from_micros(1500);
-        const YIELD_LEAD: Duration = Duration::from_micros(250);
-        let target = Instant::now() + dur;
-        if dur > SPIN_LEAD {
-            std::thread::sleep(dur - SPIN_LEAD);
-        }
-        while let Some(left) = target.checked_duration_since(Instant::now()) {
-            if left > YIELD_LEAD {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-    };
     let hr = if wait > limit {
-        precise_sleep(limit);
+        std::thread::sleep(limit);
         TIMEOUT
     } else {
-        precise_sleep(wait);
+        std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        if let Some(target) = target {
-            let now = Instant::now();
-            // Carry the target over for ordinary timer overshoot, but
-            // begin a new cadence after an actual missed frame start.
-            let chosen = if now.saturating_duration_since(target) < Duration::from_millis(2) {
-                target
-            } else {
-                now
-            };
-            *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(chosen);
-        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]

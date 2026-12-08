@@ -64,11 +64,6 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
-    /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
-    pub(crate) cull: bool,
-    /// One of the title's final composite programs (`crate::postfx`).
-    pub(crate) composite: bool,
-    counted: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -80,39 +75,9 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// Forget shaders the cache owns alone. No live pipeline or worker can have
-/// a borrowed translation without owning its Shader.
-pub(crate) fn trim_unused() {
-    make::trim_unused();
-    let mut released = Vec::new();
-    if let Some(shaders) = SHADERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let unused: Vec<_> = shaders.iter().filter(|(_, shader)| Arc::strong_count(shader) == 1)
-            .map(|(key, _)| *key).collect();
-        released.extend(unused.into_iter().filter_map(|key| shaders.remove(&key)));
-    }
-    if !released.is_empty() {
-        tracing::debug!(shaders = released.len(), "memory trim: cache-only shaders released");
-    }
-}
-
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code.
+/// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-impl Drop for Shader {
-    fn drop(&mut self) {
-        if !self.counted {
-            return;
-        }
-        use std::sync::atomic::Ordering::Relaxed;
-        KEPT[0].fetch_sub(1, Relaxed);
-        KEPT[1].fetch_sub(self.container.len() as u64, Relaxed);
-        if let Some(Some(translated)) = self.translated.get() {
-            KEPT[2].fetch_sub(1, Relaxed);
-            KEPT[3].fetch_sub(translated.host.dxil.len() as u64, Relaxed);
-        }
-    }
-}
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
@@ -141,16 +106,12 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                composite: crate::postfx::is_composite(stage, &hash),
-                counted: true,
-                hash,
+                hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
-                cull: crate::cullfirst::of_container(stage, bytes),
             })
         })
         .clone()
@@ -419,9 +380,6 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
-        cull: first.cull,
-        composite: first.composite,
-        counted: false,
     }))
 }
 
@@ -632,7 +590,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready_async(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
 /// Host pipelines queued and not made yet.
@@ -682,10 +640,6 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
-    // (`LARP_CULL_FIRST`) The culling chain is never skipped: draws would read another frame's counts.
-    if crate::cullfirst::on() && shaders.iter().any(|shader| shader.cull) {
-        return None;
-    }
     shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
@@ -694,20 +648,6 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
-}
-
-/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
-/// its shaders, by stage, hash and the title's name.
-pub(crate) fn refused(this: This) -> Option<String> {
-    if this.is_null() || !make::refused(&pipeline(this).host) {
-        return None;
-    }
-    let shaders = &pipeline(this).shaders;
-    let named: Vec<String> = shaders
-        .iter()
-        .map(|s| format!("{} {} {}", s.stage, s.hash, make::entry_name(&s.container).unwrap_or("?")))
-        .collect();
-    Some(named.join(", "))
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -785,7 +725,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -869,7 +809,7 @@ pub(crate) extern "system" fn create_compute_x(
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
-/// type then its data, padded to 8 bytes.
+/// type then its data, padded to 8 bytes before the next subobject.
 #[repr(C)]
 pub(crate) struct StreamDesc {
     size: usize,
@@ -904,6 +844,29 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     }
 }
 
+/// Bytes of a subobject the reader uses, excluding its trailing alignment.
+/// Blend and sample-description subobjects are padded to 8 bytes for the next
+/// subobject, but the final subobject need not include that padding.
+fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
+    let data_size = match kind {
+        8 => std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>(),
+        17 => std::mem::size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(),
+        _ => return padded_size,
+    };
+    4 + data_size
+}
+
+/// The exclusive end of a subobject. A missing alignment tail is allowed
+/// only when the subobject's data ends exactly at the end of the stream.
+fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) -> Option<usize> {
+    let data_end = at.checked_add(data_size)?;
+    let padded_end = at.checked_add(padded_size)?;
+    if padded_end <= total {
+        Some(padded_end)
+    } else {
+        (data_end == total).then_some(data_end)
+    }
+}
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
 pub(crate) extern "system" fn create_stream(
@@ -923,7 +886,11 @@ pub(crate) extern "system" fn create_stream(
     let mut graphics = host::GraphicsState::default();
     let mut record = created::Record::new(true);
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc
+        .size
+        .checked_sub(at)
+        .is_some_and(|remaining| remaining >= 8)
+    {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -934,20 +901,32 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        let data_size = subobject_data_size(kind, size);
+        let Some(end) = subobject_end(at, size, data_size, desc.size) else {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                data_size,
+                total = desc.size,
+                "pipeline subobject: truncated, the description is rejected"
+            );
+            return E_INVALIDARG;
+        };
         if let Some(stage) = stage {
             // SAFETY: a shader subobject has its bytecode at +8.
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
-        // SAFETY: a whole subobject of this kind, `size` bytes, lies at `at`.
+        // SAFETY: the subobject's data bytes, `data_size`, were checked above.
         unsafe {
             if graphics.read(kind, desc.stream.add(at)) {
-                record.subobject(kind, desc.stream.add(at), size);
+                record.subobject(kind, desc.stream.add(at), data_size);
             }
         }
-        at += size;
+        at = end;
     }
-    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -972,6 +951,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+mod manifest;
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -993,20 +973,12 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+pub use make::configure_graphics_pipeline_residency;
+
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
-}
-
-/// Rebuilds recorded pipelines into the normal cache without running the title.
-pub fn precompile(used_only: bool) -> Result<u64, &'static str> {
-    make::precompile(used_only)
-}
-
-/// The pipeline cache folder, if there is one.
-pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
-    blobs::dir()
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
@@ -1027,9 +999,10 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
-/// Enables late graphics warmup once the title's render-phase hook is installed.
-pub fn enable_late_drawn() {
-    make::drawn::enable();
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
@@ -1112,4 +1085,39 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::{subobject_data_size, subobject_end};
+
+    #[test]
+    fn stream_subobject_bounds_allow_only_missing_final_padding() {
+        // Blend (336 padded, 332 read) and sample description (16 padded,
+        // 12 read) may omit their final 4-byte alignment tail.
+        assert_eq!(subobject_data_size(8, 336), 332);
+        assert_eq!(subobject_data_size(17, 16), 12);
+        assert_eq!(subobject_end(0, 336, 332, 336), Some(336));
+        assert_eq!(subobject_end(0, 336, 332, 332), Some(332));
+        assert_eq!(subobject_end(0, 16, 12, 12), Some(12));
+
+        // Rasterizer's 48 bytes are its 4-byte type plus 44-byte data, not
+        // trailing padding; other subobjects have no optional tail either.
+        assert_eq!(subobject_data_size(10, 48), 48);
+        assert_eq!(subobject_data_size(9, 8), 8);
+        assert_eq!(subobject_end(0, 48, 48, 48), Some(48));
+        assert_eq!(subobject_end(0, 8, 8, 8), Some(8));
+        assert_eq!(subobject_end(8, 8, 8, 16), Some(16));
+
+        // Partial padding is not enough to start another subobject.
+        assert_eq!(subobject_end(0, 336, 332, 333), None);
+        assert_eq!(subobject_end(0, 336, 332, 335), None);
+        assert_eq!(subobject_end(0, 336, 332, 331), None);
+        assert_eq!(subobject_end(0, 16, 12, 13), None);
+        assert_eq!(subobject_end(0, 16, 12, 15), None);
+
+        // Checked arithmetic still rejects wrapped offsets and ends.
+        assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
+        assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
 }

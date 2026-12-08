@@ -12,12 +12,12 @@ use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
-use super::{BoundKeys, HookOffsets, Refusal, Style, font::Fonts};
+use super::{HookOffsets, Refusal, Style, font::Fonts};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -25,8 +25,8 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The bound on icon-movie variants kept alive for the title, including rebinds.
-const MOST_DRAWN: usize = 32;
+/// The most distinct icon movies redrawn in one run; the title has one.
+const MOST_DRAWN: usize = 8;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -115,8 +115,7 @@ fn warn_once(warning: Warning) {
 
 /// A movie the store handed over and our redrawn copy of it.
 struct Drawn {
-    original: Arc<[u8]>,
-    bound: Option<Arc<BoundKeys>>,
+    original: Box<[u8]>,
     redrawn: &'static [u8],
 }
 
@@ -125,7 +124,7 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    original: Arc<[u8]>,
+    redrawn: &'static [u8],
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
@@ -133,7 +132,7 @@ struct Stored {
 /// is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
-    refused: Vec<Arc<[u8]>>,
+    refused: Vec<Box<[u8]>>,
     stored: Vec<Stored>,
 }
 
@@ -309,16 +308,11 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Arc<[u8]>) -> Option<&'static [u8]> {
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let bound = match style {
-        Style::KeyCaps => super::bound_keys(),
-        Style::PlayStation => None,
-    };
+fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original && drawn.bound == bound)
+            .find(|drawn| drawn.original == original)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -337,20 +331,16 @@ fn redrawn(original: Arc<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match style.redraw(&original, &glyph, bound.as_deref()) {
+    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
+    let warning = match style.redraw(&original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
             }
-            if kept.drawn.len() >= MOST_DRAWN {
-                drop(kept);
-                warn_once(Warning::TooManyMovies);
-                return None;
-            }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, bound, redrawn });
+            kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
@@ -369,10 +359,7 @@ fn redrawn(original: Arc<[u8]>) -> Option<&'static [u8]> {
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
     let mut kept = kept();
-    if matches!(warning, Warning::Unreadable)
-        && kept.refused.len() < MOST_DRAWN
-        && !kept.refused.contains(&original)
-    {
+    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
         kept.refused.push(original);
     }
     drop(kept);
@@ -388,11 +375,10 @@ fn redrawn(original: Arc<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let original = unsafe { copy_of(memory) }.map(Arc::<[u8]>::from);
-    let original = original.filter(|original| redrawn(Arc::clone(original)).is_some());
+    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(original) = original else {
+    let Some(redrawn) = redrawn else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -402,20 +388,19 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        original,
+        redrawn,
     });
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    let original = kept()
+    kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| Arc::clone(&stored.original))?;
-    redrawn(original)
+        .map(|stored| stored.redrawn)
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
@@ -683,13 +668,5 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
-
-        // A later movie load uses the new mapping even when the store
-        // still supplies the same original icon movie at the same address.
-        assert!(super::super::use_bound_keys(vec![(larp_core::pad::PadControl::A, vec![b'K'])]));
-        let refreshed = ask(3, &name, &two);
-        assert_eq!(refreshed.len(), 1);
-        assert_ne!(refreshed, served);
-        assert_eq!(ask(3, &name, &two), refreshed);
     }
 }

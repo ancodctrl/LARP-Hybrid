@@ -16,6 +16,11 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// Serialises GPU/WARP shader tests across modules (concurrent WARP devices
+/// can crash the test process).
+#[cfg(test)]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -67,11 +72,9 @@ impl Host {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
-            // `LARP_D3D12_DEBUG=1`: the debug layer, whose messages a
-            // refused pipeline's error then carries (`0` leaves it off).
-            if std::env::var_os("LARP_D3D12_DEBUG")
-                .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
-            {
+            // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
+            // refused pipeline's error then carries.
+            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug

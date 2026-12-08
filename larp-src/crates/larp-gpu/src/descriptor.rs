@@ -11,7 +11,6 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
-mod framed;
 #[cfg(test)]
 mod read_tests;
 pub(crate) mod stage;
@@ -149,20 +148,34 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 /// [`release_dynamic`] over its use of one.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Changes the live shader heap registry without retaining old snapshots.
+/// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
+/// recording thread asks at every descriptor the title writes, and a lock's
+/// count, even one only read, is a line of memory they pass between them. A
+/// list is published whole and stays for the run (a reader may be in it):
+/// one for each heap made or dropped, a few a run. A reader in an older
+/// list may find a heap dropped since, where the lock had the drop wait for
+/// it: only for a descriptor the title writes into a heap it is releasing,
+/// whose callers used the heap past the lock as well.
+static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Changes [`SHADER_HEAPS`] by `f` and publishes it.
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
+    let read = Box::leak(Box::new(heaps.clone()));
+    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: null, or a list published for the run.
+    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let &(_, _, at) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))?;
     // SAFETY: a heap is in the list until it is dropped, and the title
-    // writes no descriptor into a heap it is releasing.
+    // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
     Some((heap, heap.index(handle)?))
 }
@@ -312,8 +325,11 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {
             crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
         }
     }
 }
@@ -761,33 +777,18 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
-fn framed_name(i: u32, generation: u32) -> Option<u64> {
-    let packed = payload(i, generation);
-    (generation >> KIND_SHIFT == PLACED
-        && (packed >> PLACED_ADDRESS_BITS) as u32 == framed::SHAPE
-        && framed::mode() == framed::Mode::Live)
-        .then_some(packed & ((1 << PLACED_ADDRESS_BITS) - 1))
-}
-
 /// The view of placed memory [`placed_words`] named, or of a mip handle
 /// [`mip_words`] named.
 fn placed_of(i: u32, generation: u32) -> Option<View> {
-    if let Some(name) = framed_name(i, generation) {
-        return framed::view(name);
-    }
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
-    let shape = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
-    Some(placed_view(shape, address))
-}
-
-fn placed_view(&(unordered, resource, rest): &Shape, address: u64) -> View {
+    let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
     desc[12..].copy_from_slice(&rest[10..]);
-    View::Placed(unordered, resource, desc)
+    Some(View::Placed(unordered, resource, desc))
 }
 
 /// The record words that name the view of the mip handle `handle` with
@@ -801,9 +802,13 @@ fn mip_words(shape: u32, handle: u64) -> [u32; 2] {
 /// How many table entries of views without a resource are kept
 /// ([`Views::ownerless`]). Once the shapes of placed views are full (the
 /// title makes far more of them than it has kinds of textures when their
-/// padding is left as the stack held it), every placed view it writes
-/// becomes such an entry and grows RAM until frame time doubles.
-/// `LARP_OWNERLESS_VIEWS=<n>` keeps `n` (0: all, as before).
+/// padding is left as the stack held it: 4,194,304 after half an hour),
+/// every placed view it writes becomes such an entry, some 15,000 a second.
+/// Kept for the run they took 16.7 GB after 70 minutes and the frame time
+/// doubled, which is the slowdown and the stuttering sound after long play.
+/// A descriptor names the view it was written with for a frame or a few, so
+/// the oldest of a million are long out of use. `LARP_OWNERLESS_VIEWS=<n>`
+/// keeps `n` (0: all, as before).
 fn ownerless_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
@@ -823,8 +828,7 @@ impl Views {
             Ok(n) => return Some(n),
             Err(place) => place,
         };
-        let limit = if framed::mode() == framed::Mode::Live { SHAPES - 1 } else { SHAPES };
-        if self.shapes >= limit {
+        if self.shapes >= SHAPES {
             return None;
         }
         let at = self.shapes;
@@ -859,6 +863,11 @@ impl Views {
 
     /// Frees entry `i` if it still holds the view it had at `generation`
     /// (it may have been freed and made again for another view since).
+    /// A slot still naming that generation reads as no view. The host
+    /// descriptor stays until the title writes the slot again: these are
+    /// the oldest of a million, and a placed view is rewritten within a
+    /// frame, so telling the heap pass to remake them would null a slot
+    /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
         let Some((view, current)) = self.list.get(i as usize).cloned() else {
             return;
@@ -914,25 +923,12 @@ fn words_for(view: View) -> [u32; 2] {
             {
                 return mip_words(shape, address);
             }
-            if address >> PLACED_ADDRESS_BITS == 0 {
-                let mode = framed::mode();
-                if mode != framed::Mode::Off && stage::per_frame_buffer(&view) {
-                    let hash = shape_hash(&shape);
-                    if let Ok(number) = shape_indexed(&shape, hash) {
-                        return placed_words(number, address);
-                    }
-                    let frame = crate::frame::current();
-                    if !framed::recurring(hash, frame)
-                        && let Some(name) = framed::name(&placed_view(&shape, address), frame, mode)
-                    {
-                        return placed_words(framed::SHAPE, name);
-                    }
-                }
-                if let Some(shape) = shape_number(shape) {
-                    #[cfg(feature = "diagnostics")]
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
-                }
+            if address >> PLACED_ADDRESS_BITS == 0
+                && let Some(shape) = shape_number(shape)
+            {
+                #[cfg(feature = "diagnostics")]
+                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return placed_words(shape, address);
             }
         }
         _ => {}
@@ -1487,10 +1483,6 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
-    if let Some(name) = framed_name(i, generation) {
-        let View::Placed(_, _, desc) = framed::view(name)? else { return None };
-        return Some(u64::from(desc[10]) | u64::from(desc[11]) << 32);
-    }
     (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
 }
 

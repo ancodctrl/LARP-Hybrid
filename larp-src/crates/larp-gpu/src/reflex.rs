@@ -143,35 +143,11 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static FRAME_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static LIMIT_GIVEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const NONE: u8 = u8::MAX;
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
-}
-
-/// CNF's opt-in Reflex limiter. The title's own cap remains intact.
-pub fn set_frame_cap(fps: f64) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_REFLEX_LIMIT").is_some_and(|v| v == "1")) {
-        FRAME_CAP.store(fps as u32, Relaxed);
-    }
-}
-
-fn wanted_limit(mode: u8) -> u32 {
-    let cap = FRAME_CAP.load(Relaxed);
-    if cap == 0 || mode == Mode::Off as u8 {
-        return 0;
-    }
-    // Both Streamline backends count generated presents in the limiter.
-    let generated = if crate::skodar::reflex_ready() {
-        crate::skodar::generating()
-    } else {
-        crate::slfg::generating()
-    };
-    (1_000_000.0 / (f64::from(cap) * f64::from(generated + 1))).round() as u32
 }
 
 /// For the settings menu: how the mode stands now.
@@ -195,29 +171,12 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
-    if wanted == Mode::Off as u8 && streamline && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
-}
-
-// Streamline's Reflex and PCL: Skodar's where it loaded Streamline
-// (`crate::skodar`), else the Streamline backend's (`crate::slfg`); only one
-// of them is in.
-
-fn streamline_mode(mode: u32, limit: u32) -> i32 {
-    if crate::skodar::reflex_ready() { crate::skodar::reflex_mode(mode, limit) } else { crate::slfg::reflex_set(mode, limit) }
-}
-
-fn streamline_marker(frame: u64, kind: u32) -> i32 {
-    if crate::skodar::reflex_ready() { crate::skodar::reflex_marker(kind, frame) } else { crate::slfg::pcl_marker(frame, kind) }
-}
-
-fn streamline_sleep(frame: u64) -> i32 {
-    if crate::skodar::reflex_ready() { crate::skodar::reflex_sleep(frame) } else { crate::slfg::reflex_sleep(frame) }
+    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }
 
 fn api() -> Option<&'static Api> {
     let wanted = wanted_now();
-    if GIVEN.load(Relaxed) != wanted || LIMIT_GIVEN.load(Relaxed) != wanted_limit(wanted) {
+    if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
@@ -228,8 +187,7 @@ fn api() -> Option<&'static Api> {
 fn give(wanted: u8) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    let limit = wanted_limit(wanted);
-    if GIVEN.load(Relaxed) == wanted && LIMIT_GIVEN.load(Relaxed) == limit {
+    if GIVEN.load(Relaxed) == wanted {
         return;
     }
     let on = wanted != Mode::Off as u8;
@@ -249,7 +207,7 @@ fn give(wanted: u8) {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: limit,
+                minimum_interval_us: 0,
                 use_markers: 1,
                 use_min_queue_time: 0,
                 reserved: [0; 30],
@@ -258,7 +216,7 @@ fn give(wanted: u8) {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                streamline_mode(u32::from(on) + u32::from(boost), limit)
+                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
@@ -278,14 +236,13 @@ fn give(wanted: u8) {
         }
     };
     ACTIVE.store(active, Relaxed);
-    LIMIT_GIVEN.store(limit, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
 
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    if crate::skodar::reflex_ready() || crate::slfg::reflex_ready() {
+    if crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
             -1
         }
@@ -391,7 +348,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     if api.streamline {
-        if streamline_marker(frame, kind as u32) != 0 {
+        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
         }
         return;
@@ -434,7 +391,7 @@ pub fn tick_begin() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
-            streamline_sleep(frame) != 0
+            crate::slfg::reflex_sleep(frame) != 0
         } else {
             // SAFETY: the host device.
             unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
@@ -539,8 +496,13 @@ pub(crate) fn present_end(frame: u64) {
     }
 }
 
-/// The log's line of what was counted since the last, while the mode is on.
+/// The log's lines of what was counted since the last, while the mode is
+/// on, right after the frame line (`crate::host`'s meter): the sleeps for a
+/// release build too, indented as that line's continuation, where there
+/// were any (none with `LARP_REFLEX_SLEEP=0` or without a game tick).
 pub(crate) fn line() {
+    // Taken while the mode is off too: sleeps from before it went off are
+    // not of the time since the last line once it is on again.
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
@@ -566,4 +528,55 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+/// For tests of [`line`] through the frame meter (`crate::host`'s
+/// `meter_tests`, under their lock: the mode and the counts are
+/// process-wide).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{ACTIVE, LONGEST_US, Relaxed, SLEEPS, SLEPT_US};
+
+    /// The mode on, as if the driver had taken it, until dropped; then off
+    /// with no sleeps counted.
+    pub(crate) struct On;
+
+    impl On {
+        pub(crate) fn new() -> Self {
+            ACTIVE.store(true, Relaxed);
+            On
+        }
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Relaxed);
+            for count in [&SLEEPS, &SLEPT_US, &LONGEST_US] {
+                count.store(0, Relaxed);
+            }
+        }
+    }
+
+    /// A sleep before a game tick of `us` microseconds, counted as
+    /// `tick_begin` counts the driver's.
+    pub(crate) fn slept(us: u64) {
+        super::slept(us);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sleep_enabled;
+
+    #[test]
+    fn reflex_sleep_defaults_on_and_honors_disable_values() {
+        assert!(parse_sleep_enabled(None));
+        assert!(parse_sleep_enabled(Some("")));
+        assert!(parse_sleep_enabled(Some("1")));
+        assert!(parse_sleep_enabled(Some("true")));
+        assert!(!parse_sleep_enabled(Some("0")));
+        assert!(!parse_sleep_enabled(Some("off")));
+        assert!(!parse_sleep_enabled(Some("FALSE")));
+        assert!(!parse_sleep_enabled(Some(" no ")));
+    }
 }

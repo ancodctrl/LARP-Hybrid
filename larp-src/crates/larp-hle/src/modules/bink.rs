@@ -3,10 +3,8 @@
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
-//! intros) until the first looping movie (the menu's) is seen, and nothing
-//! after it, so a movie in a mission or on a TV always plays; `all` skips
-//! every movie, those that loop too (menu backgrounds, which then stay
-//! dark, and the screens in the world). `LARP_SKIP_INTRO=1` skips only the intro, straight to the menu:
+//! intros), `all` those that loop too (menu backgrounds, which then stay
+//! dark). `LARP_SKIP_INTRO=1` skips only the intro, straight to the menu:
 //! the title opens its movies from memory, so no name reaches the DLL, and
 //! the intro is the first movie, skipped only when its size and length are
 //! the intro's ([`INTRO`]); no later movie is skipped.
@@ -53,27 +51,14 @@ enum Mode {
 const INTRO: (u32, u32, u32) = (3840, 2160, 450);
 /// Whether the first movie has been looked at ([`Mode::Intro`]).
 static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
-/// Whether the start's movies are over ([`Mode::NotLooping`]): a looping movie (the menu's
-/// background, or a screen in the world) has been seen. After it nothing is skipped: a movie
-/// that plays once in a mission or on a TV is played. Skipped, it was held on its last frame
-/// undecoded for the rest of the run (green screens; a mission waiting on its movie crashed).
-static STARTUP_OVER: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_SKIP_BINK` (`0`, `1` or `all`), as [`larp_core::switch::word`]
+/// reads it.
 fn parse_mode(value: Option<&OsStr>) -> Mode {
-    let Some(value) = value.and_then(OsStr::to_str) else {
-        return Mode::Off;
-    };
-    match value.trim() {
-        "" | "0" => Mode::Off,
-        "1" => Mode::NotLooping,
-        v if v.eq_ignore_ascii_case("all") => Mode::All,
-        v => {
-            tracing::warn!(
-                value = v,
-                "LARP_SKIP_BINK: expected 1 or all; not skipping"
-            );
-            Mode::Off
-        }
+    match larp_core::switch::word_in("LARP_SKIP_BINK", value, &["0", "1", "all"]) {
+        Some("1") => Mode::NotLooping,
+        Some("all") => Mode::All,
+        _ => Mode::Off,
     }
 }
 
@@ -110,7 +95,6 @@ const NAMES: [&str; 9] = [
     "BinkGoto",
 ];
 const CLOSE: usize = 0;
-const GOTO: usize = 8;
 
 type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
 
@@ -201,14 +185,8 @@ fn skipped(movie: *mut Movie) -> bool {
         let wanted = if mode == Mode::Intro as u8 {
             let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
             first && (m.width, m.height, m.frames) == INTRO
-        } else if mode == Mode::NotLooping as u8 {
-            let over = STARTUP_OVER.load(Ordering::Relaxed);
-            if looping {
-                STARTUP_OVER.store(true, Ordering::Relaxed);
-            }
-            !looping && !over
         } else {
-            true
+            !looping || mode == Mode::All as u8
         };
         let skip = m.frames > 0 && wanted;
         tracing::info!(
@@ -222,20 +200,6 @@ fn skipped(movie: *mut Movie) -> bool {
         skip
     });
     if skip {
-        // Ended by the DLL itself where the title binds `BinkGoto`: its last frame decoded as a
-        // played movie's is, so what the DLL and the title set up at a movie's first decode is
-        // there for the movies after it (left undecoded, the screens in the world stayed green
-        // for the rest of the run). From then on the movie goes to the DLL like any other.
-        let goto = ORIGINALS[GOTO].load(Ordering::Acquire);
-        if goto != 0 {
-            movies.insert(movie as usize, false);
-            // SAFETY: as above.
-            let frames = unsafe { (*movie).frames };
-            // SAFETY: the DLL's own `BinkGoto(movie, frame, flags)`; 0: decode up to the frame.
-            let original: Export = unsafe { std::mem::transmute::<usize, Export>(goto) };
-            original(movie, frames as usize, 0, 0);
-            return false;
-        }
         // SAFETY: as above; the title reads these fields, the DLL does not
         // run for this movie any more (except to close it).
         unsafe {
@@ -395,17 +359,9 @@ mod tests {
         assert_eq!(menu.frame_num, 2);
         assert_eq!(CALLS.load(Ordering::Relaxed), 2);
 
-        // After it the start is over: a movie that plays once (a mission's, a TV's) plays too.
-        let mut later = movie(150, 0);
-        let later_ptr: *mut Movie = &mut *later;
-        assert_eq!(wait(later_ptr, 0, 0, 0), 7);
-        next(later_ptr, 0, 0, 0);
-        assert_eq!(later.frame_num, 2);
-        close(later_ptr, 0, 0, 0);
-
         close(intro_ptr, 0, 0, 0);
         close(menu_ptr, 0, 0, 0);
-        assert_eq!(CLOSED.load(Ordering::Relaxed), 3);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
         assert!(movies().as_ref().unwrap().is_empty());
 
         // With `all`, looping movies are skipped too (decided per movie,
@@ -450,29 +406,5 @@ mod tests {
         assert_eq!(wait(late_ptr, 0, 0, 0), 7);
         close(logo_ptr, 0, 0, 0);
         close(late_ptr, 0, 0, 0);
-
-        // With the title's `BinkGoto` bound, a skipped movie is ended by the DLL (its last frame
-        // decoded) and then goes to the DLL like any other.
-        GOTOS.store(0, Ordering::Relaxed);
-        bind(Mode::Intro, dll, "BinkGoto", dll_goto);
-        FIRST_SEEN.store(false, Ordering::Relaxed);
-        let mut first = intro();
-        let first_ptr: *mut Movie = &mut *first;
-        assert_eq!(wait(first_ptr, 0, 0, 0), 7);
-        assert_eq!(first.frame_num, 450);
-        assert_eq!(GOTOS.load(Ordering::Relaxed), 1);
-        assert_eq!(wait(first_ptr, 0, 0, 0), 7);
-        assert_eq!(GOTOS.load(Ordering::Relaxed), 1);
-        close(first_ptr, 0, 0, 0);
-        ORIGINALS[GOTO].store(0, Ordering::Release);
-    }
-
-    static GOTOS: AtomicUsize = AtomicUsize::new(0);
-
-    extern "system" fn dll_goto(movie: *mut Movie, frame: usize, _: usize, _: usize) -> usize {
-        GOTOS.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the test's own movie.
-        unsafe { (*movie).frame_num = frame as u32 };
-        0
     }
 }

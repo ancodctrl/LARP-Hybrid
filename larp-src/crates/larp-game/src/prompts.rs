@@ -7,11 +7,11 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Newly loaded movies use the latest keyboard
-//! bindings. The title owns movies already on screen and animated prompts.
+//! of it is kept here. Prompts do not follow rebinding or a device change,
+//! and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::OnceLock;
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -39,17 +39,16 @@ pub enum Style {
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
-        not(any(windows, test)),
+        not(windows),
         expect(dead_code, reason = "only the Windows hook redraws the movie")
     )]
     pub(crate) fn redraw(
         self,
         movie: &[u8],
         glyph: &dyn Fn(char) -> Option<Glyph>,
-        bound: Option<&BoundKeys>,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
-            Self::KeyCaps => key_caps_for(movie, glyph, bound),
+            Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
     }
@@ -236,31 +235,21 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-type BoundKeys = [(PadControl, Vec<u8>)];
-static BOUND_KEYS: RwLock<Option<Arc<BoundKeys>>> = RwLock::new(None);
+/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
+/// when it is on: the prompts show those in place of the stand-in pad's.
+static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Returns whether the bindings changed.
-/// A control that none of its keys can name
+/// instead of the stand-in pad's. Called before the hook is placed; `false`
+/// when keys were given already. A control that none of its keys can name
 /// (bound to the mouse wheel, or not at all: the right stick is the mouse)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    let mut bound = BOUND_KEYS.write().unwrap_or_else(|e| e.into_inner());
-    if bound.as_deref() == Some(keys.as_slice()) {
-        return false;
-    }
-    *bound = Some(Arc::from(keys));
-    true
+    BOUND_KEYS.set(keys).is_ok()
 }
 
-#[cfg(windows)]
-fn bound_keys() -> Option<Arc<BoundKeys>> {
-    BOUND_KEYS.read().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-#[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(None, controls)
+    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -505,18 +494,13 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
 
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
-#[cfg(test)]
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
 pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
-    key_caps_for(movie, glyph, None)
-}
-
-fn key_caps_for(
-    movie: &[u8],
-    glyph: &dyn Fn(char) -> Option<Glyph>,
-    bound: Option<&BoundKeys>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
@@ -524,7 +508,7 @@ fn key_caps_for(
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| labels_for(bound, controls(number)?))
+        .filter_map(|&(number, _)| input_labels(controls(number)?))
         .flatten()
         .flat_map(str::chars)
     {
@@ -541,7 +525,7 @@ fn key_caps_for(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(|controls| labels_for(bound, controls)) else {
+        let Some(keys) = controls(*number).and_then(input_labels) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))

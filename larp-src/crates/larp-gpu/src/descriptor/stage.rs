@@ -508,7 +508,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 }
 
 /// Lets go the ended views and sets no live list can find any more: a
-/// burst (a sweep's, 65,537 waited at once) on the releasing thread,
+/// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
@@ -1363,9 +1363,6 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
             if let Some(c) = carried(r)
                 && let Some(taken) = take_carried(&c)
             {
-                if let Some(name) = super::framed_name(r.i, r.generation) {
-                    super::framed::touch(name);
-                }
                 return Got::Staged(taken);
             }
             take_entry(r, true)
@@ -1386,12 +1383,7 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
-            Some(taken) => {
-                if let Some(name) = super::framed_name(r.i, r.generation) {
-                    super::framed::touch(name);
-                }
-                Some(taken)
-            }
+            Some(taken) => Some(taken),
             None => match take_entry(r, false) {
                 Got::Staged(taken) => Some(taken),
                 _ => None,
@@ -1927,7 +1919,7 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -1940,7 +1932,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
         mine
     };
 }
@@ -2129,39 +2121,11 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-impl Drop for Mine {
-    fn drop(&mut self) {
-        if !self.slots.is_empty()
-            && let Some(heap) = heap()
-        {
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
-        }
-        // FrameSet::drop retires the slots that were actually used.
-    }
-}
-
-/// A transient placed buffer belongs to the same graphics-heap ranges as the
-/// carried views. Textures, streamed pieces and mip handles keep ordinary names.
-pub(super) fn per_frame_buffer(view: &View) -> bool {
-    if !matches!(view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
-        return false;
-    }
-    let Some((start, end)) = range(view) else { return false };
-    if crate::pieces::holds(start, 1) {
-        return false;
-    }
-    with_mine(|m| {
-        m.begin();
-        within(&m.heap, start, end)
-    })
-}
-
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
-    super::framed::report();
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
@@ -2227,19 +2191,7 @@ pub(crate) fn sweep() {
         drop(unindexed);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines = {
-        let mut registered = MINES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut live = Vec::new();
-        registered.retain(|weak| {
-            if let Some(mine) = weak.upgrade() {
-                live.push(mine);
-                true
-            } else {
-                false
-            }
-        });
-        live
-    };
+    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {

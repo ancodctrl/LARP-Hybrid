@@ -17,8 +17,9 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
-//! thread that another thread's arena overtook meanwhile is a spare.
+//! made ([`Staging::cut_with`]). An arena made by a thread that another
+//! thread's arena overtook meanwhile is a spare. Idle spares go back
+//! after the load ([`Staging::trim`]).
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -32,7 +33,6 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-/// Idle spare upload arenas are trimmed after this many milliseconds.
 const IDLE_MS: u64 = 5_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
@@ -189,27 +189,6 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
-    /// Extends the tail piece of the current arena `arena` (whose bytes end at
-    /// `expect_end`) by `len` contiguous bytes without incrementing `waiting`,
-    /// so consecutive adjacent copies can be coalesced into one `CopyBufferRegion`.
-    pub(crate) fn try_extend(&mut self, arena: usize, expect_end: u64, len: u64) -> Option<*mut u8> {
-        if self.current != Some(arena) || len == 0 {
-            return None;
-        }
-        let a = self.arenas.get_mut(arena)?.as_mut()?;
-        if a.used != expect_end {
-            return None;
-        }
-        let next_used = expect_end.checked_add(len)?.next_multiple_of(16);
-        if next_used > ARENA {
-            return None;
-        }
-        a.used = next_used;
-        a.usage.idle_since = None;
-        // SAFETY: `[expect_end, expect_end + len)` lies inside the arena's `ARENA`-byte mapping.
-        Some(unsafe { a.data.add(expect_end as usize) })
-    }
-
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
@@ -284,5 +263,32 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        for _ in 1..ARENA / ARENA_PIECE_MOST {
+            let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
+            staging.taken(piece.arena, 7);
+        }
+        let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        assert_eq!(first.arena, Some(0));
+        assert_eq!(active.arena, Some(1));
+
+        assert!(staging.trim(7, IDLE_MS).is_empty());
+        staging.taken(first.arena, 8);
+        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
+        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
+        let released = staging.trim(8, IDLE_MS * 4);
+        assert_eq!(released.as_slice(), &[first.buffer]);
+        assert!(staging.arenas[0].is_none());
+        staging.taken(active.arena, 9);
+        let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+        assert_eq!(staging.arenas.len(), 2);
+        assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
     }
 }
