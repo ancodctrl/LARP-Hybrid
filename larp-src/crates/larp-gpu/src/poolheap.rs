@@ -405,6 +405,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        let _ = configure_alias_heap(&host.device, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -431,6 +432,53 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+// Adapted from DelusionFix v1.7.0 / larpcity/larp #2073. A priority is
+// a hint to WDDM, not a residency guarantee or a memory-budget adjustment.
+fn alias_priority(value: Option<&std::ffi::OsStr>) -> Result<bool, ()> {
+    let Some(value) = value else { return Ok(false) };
+    match value.to_str().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("high") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("default") => Ok(false),
+        _ => Err(()),
+    }
+}
+
+fn alias_residency_high() -> bool {
+    static HIGH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HIGH.get_or_init(|| {
+        let value = std::env::var_os("LARP_ALIAS_RESIDENCY");
+        match alias_priority(value.as_deref()) {
+            Ok(high) => high,
+            Err(()) => {
+                tracing::warn!(?value, "alias pool: invalid LARP_ALIAS_RESIDENCY; leaving default priority");
+                false
+            }
+        }
+    })
+}
+
+/// Only newly created alias-pool heaps reach here, before publishing their
+/// layout. No placed resource is retagged; no allocations are made resident.
+fn configure_alias_heap(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &ID3D12Heap,
+) -> Option<crate::residency::Outcome> {
+    use crate::residency::{Outcome, Priority};
+    if !alias_residency_high() {
+        return None;
+    }
+    // The common residency path honors the master switch, unsupported-device
+    // handling, and counters. A failed request never affects heap creation.
+    let outcome = crate::residency::set_heap(device, heap, Priority::Critical);
+    static APPLIED: std::sync::Once = std::sync::Once::new();
+    static SKIPPED: std::sync::Once = std::sync::Once::new();
+    match outcome {
+        Outcome::Applied => APPLIED.call_once(|| tracing::info!("alias pool: HIGH residency priority accepted (LARP_ALIAS_RESIDENCY=high)")),
+        _ => SKIPPED.call_once(|| tracing::warn!(?outcome, "alias pool: HIGH residency priority not applied; continuing with default priority")),
+    }
+    Some(outcome)
 }
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
@@ -487,4 +535,76 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use crate::residency::Outcome;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    #[test]
+    fn alias_priority_is_explicit_and_defaults_off() {
+        assert_eq!(alias_priority(None), Ok(false));
+        for value in ["high", " HIGH ", "High"] {
+            assert_eq!(alias_priority(Some(OsStr::new(value))), Ok(true));
+        }
+        for value in ["off", " OFF ", "default", "Default"] {
+            assert_eq!(alias_priority(Some(OsStr::new(value))), Ok(false));
+        }
+        for value in ["", "1", "on", "true", "low", "maximum"] {
+            assert_eq!(alias_priority(Some(OsStr::new(value))), Err(()));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the RTX 3070; run each environment configuration in a separate process"]
+    fn alias_priority_rtx3070_probe() -> windows::core::Result<()> {
+        // SAFETY: enumerate real DXGI adapters, then create a device on the
+        // exact NVIDIA model rather than on a possible software/default adapter.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+        let mut device = None;
+        for index in 0..32 {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+            let desc = unsafe { adapter.GetDesc1()? };
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            if desc.VendorId == 0x10de && name == "NVIDIA GeForce RTX 3070" {
+                let mut candidate: Option<ID3D12Device> = None;
+                unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate)? };
+                device = candidate;
+                break;
+            }
+        }
+        let device = device.expect("RTX 3070 not found or no D3D12 device returned");
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: PAGE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&desc, &mut heap)? };
+        let heap = heap.expect("CreateHeap returned no heap");
+        let before = crate::residency::counts();
+        let outcome = configure_alias_heap(&device, &heap);
+        let after = crate::residency::counts();
+        println!("ALIAS_PRIORITY_RTX3070: {outcome:?}; before={before:?}; after={after:?}");
+        if !alias_residency_high() {
+            assert_eq!(outcome, None);
+            assert_eq!(before, after);
+        } else if !crate::residency::enabled() {
+            assert_eq!(outcome, Some(Outcome::Disabled));
+            assert_eq!(before, after);
+        } else {
+            // Report driver rejection separately from source/build validation.
+            assert_eq!(outcome, Some(Outcome::Applied), "RTX 3070 did not accept HIGH priority");
+            assert_eq!(after[0], before[0] + 1);
+            assert_eq!(after[1..], before[1..]);
+        }
+        Ok(())
+    }
 }

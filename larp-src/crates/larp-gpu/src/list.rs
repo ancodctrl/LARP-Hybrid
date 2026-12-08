@@ -1281,6 +1281,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1288,7 +1289,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        // D3D12 CopyResource requires distinct host resources. Do not
+        // record a copy or mark a write when the title aliases the same one.
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1423,6 +1426,14 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        // Different subresources of the same texture remain valid. For
+        // kind 0 only the low 32 bits of the footprint union name a subresource.
+        if same_texture_subresource(
+            to.as_raw() == texture.as_raw(), dst.kind, src.kind,
+            dst.footprint.offset as u32, src.footprint.offset as u32,
+        ) {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1809,6 +1820,9 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    // A clear with no depth/stencil bit set is not a D3D12 command. Skip
+    // before looking up the view or declaring its resource written.
+    let Some(clear_flags) = depth_clear_flags(flags) else { return };
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
     else {
         return;
@@ -1845,7 +1859,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -1970,7 +1984,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -1990,7 +2004,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2687,6 +2701,56 @@ fn value_written(this: This, address: u64, value: u64) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!("WRITE VALUE at {address:#x} value {value:#x}")
         });
+    }
+}
+
+// D3D12 guards adapted from DelusionFix v1.7.0 / larpcity #2010 (egemego).
+fn same_texture_subresource(same_resource: bool, dst_kind: u32, src_kind: u32, dst: u32, src: u32) -> bool {
+    same_resource && dst_kind == 0 && src_kind == 0 && dst == src
+}
+
+fn depth_clear_flags(flags: u32) -> Option<i32> {
+    let flags = (flags & 3) as i32;
+    (flags != 0).then_some(flags)
+}
+
+/// The complete resolved range must fit without overflowing either product or sum.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    count.checked_mul(elem_bytes).and_then(|total| offset.checked_add(total)).is_some_and(|end| end <= size)
+}
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{depth_clear_flags, resolve_range_fits, same_texture_subresource};
+
+    #[test]
+    fn only_same_host_subresource_is_rejected() {
+        assert!(same_texture_subresource(true, 0, 0, 3, 3));
+        assert!(!same_texture_subresource(true, 0, 0, 3, 4));
+        assert!(!same_texture_subresource(false, 0, 0, 3, 3));
+        assert!(!same_texture_subresource(true, 1, 0, 3, 3));
+        assert!(!same_texture_subresource(true, 0, 1, 3, 3));
+    }
+
+    #[test]
+    fn clear_depth_requires_a_supported_flag() {
+        assert_eq!(depth_clear_flags(0), None);
+        assert_eq!(depth_clear_flags(4), None);
+        assert_eq!(depth_clear_flags(1), Some(1));
+        assert_eq!(depth_clear_flags(2), Some(2));
+        assert_eq!(depth_clear_flags(7), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(resolve_range_fits(32, 0, 88, 32));
+        assert!(resolve_range_fits(0, 1, 88, 88));
+        assert!(!resolve_range_fits(33, 0, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 4, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
     }
 }
 

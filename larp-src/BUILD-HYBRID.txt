@@ -1,0 +1,5 @@
+LARP-Hybrid RC local build
+Base: LarpCity 1.2.5-rc.1. Hybrid 12 texture allocation strategy and BCPack scratch reuse adapted from ancodctrl/LARP-Hybrid. Regression stream helpers from Hybrid 12.
+Build: cargo build --locked --release -p larp
+BCPack: AVX2 lane decoder from Hybrid 12 / DILIH / Foxhound. Automatic CPU detection; LARP_BCPACK_SCALAR=1 forces the scalar implementation.
+Integrated DILIH XMA split frames, Hybrid 12 protected DirectStorage reads, and optional DXGI adapter selection.

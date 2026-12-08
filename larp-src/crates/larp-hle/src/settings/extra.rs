@@ -174,7 +174,11 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "stream_budget",
         store: Store::Menu,
-        values: &[("", "menu.value.default"), ("2000", "2000 MB"), ("3000", "3000 MB"), ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB")],
+        values: &[
+            ("", "menu.value.default"), ("2000", "2000 MB"), ("2500", "2500 MB"),
+            ("2800", "2800 MB"), ("3000", "3000 MB"), ("3200", "3200 MB"),
+            ("4000", "4000 MB"), ("5000", "5000 MB"), ("6000", "6000 MB"),
+        ],
         first: Some("--stream-budget"),
     },
     Start {
@@ -736,6 +740,35 @@ mod tests {
         assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
         assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
         assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
+    #[test]
+    fn stream_budget_choices_persist_without_changing_default() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-stream-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let make_state = || State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let i = start("stream_budget").expect("stream budget row");
+        let mut s = make_state();
+        set(&mut s, i, 0);
+        assert_eq!(current(&make_state(), i), 0);
+        for value in ["2000", "2500", "2800", "3000", "3200", "4000", "5000", "6000"] {
+            let to = STARTS[i].values.iter().position(|&(v, _)| v == value).expect("budget choice");
+            set(&mut s, i, to);
+            assert_eq!(super::super::menu_value(&s.path, "stream_budget").as_deref(), Some(value));
+            assert_eq!(current(&make_state(), i), to);
+        }
+        set(&mut s, i, 0);
+        assert_eq!(super::super::menu_value(&s.path, "stream_budget"), None);
+        assert_eq!(current(&make_state(), i), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

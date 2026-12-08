@@ -422,7 +422,7 @@
         "setting.tree_tessellation_enabled.label": "Teselado de árboles",
         "setting.upscaler.about": "Elige entre NVIDIA DLSS, AMD FSR (FSR 4 en tarjetas AMD compatibles y FSR 3.1 en las demás) o DittoSR. Para usar DittoSR, coloca la carpeta dittosr junto a larp.exe o indica su ruta en LARP_DITTOSR_PATH. Si lo desactivas, el juego renderiza a dos tercios de la resolución de salida.",
         "setting.upscaler.label": "Escalador",
-        "setting.upscaler_mode.about": "Con DLSS, FSR o DittoSR, cada dimensión se calcula como un porcentaje de la de salida y se redondea al múltiplo de 16 píxeles más cercano. Nativo 100 % (solo antialiasing), ultra calidad 77 %, calidad 66,7 %, equilibrado 58 %, rendimiento 50 % y rendimiento ultra 33,3 %.",
+        "setting.upscaler_mode.about": "Con DLSS, FSR o DittoSR, cada dimensión se calcula como un porcentaje de la de salida y se redondea al múltiplo de 16 píxeles más cercano. Nativo 100 % (solo antialiasing), ultra calidad 77 %, calidad 66,7 %, equilibrado 58 %, rendimiento 50 % y rendimiento ultra 33,3 %. Escalas adicionales: 75%, 80%, 85%, 90%.",
         "setting.upscaler_mode.label": "Modo del escalador",
         "setting.upscaler_sharpening.about": "FSR usa su propio ajuste de nitidez y DLSS usa NVIDIA Image Scaling. En DittoSR, ajusta sharpness en dittosr.ini. El escalador del juego no aplica nitidez. Con un escalador externo, el ajuste de nitidez del juego queda desactivado.",
         "setting.upscaler_sharpening.label": "Nitidez del escalador",

@@ -92,6 +92,19 @@ pub(crate) fn class(pool: Pool) -> Class {
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// An optional, temporary ceiling owned only by the memory-watch worker.
+/// Never overwrite the player's launch budget. Zero means no ceiling.
+static PRESSURE_CAP: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pressure_cap(bytes: u64) {
+    PRESSURE_CAP.store(bytes, Relaxed);
+}
+
+fn capped_budget(system: u64, launch: u64, pressure: u64) -> u64 {
+    let cap = |b, c| if c == 0 { b } else { std::cmp::min(b, c) };
+    cap(cap(system, launch), pressure)
+}
+
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
@@ -109,11 +122,19 @@ pub(crate) struct Figures {
     pub(crate) budget: u64,
     /// The system's own budget.
     pub(crate) system: u64,
+    /// The temporary ceiling, if it actually lowers the system/launch cap.
+    pressure_limited: bool,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
 }
 
 impl Figures {
+    /// The one-time title streaming limit must not inherit a temporary
+    /// memory-watch ceiling. Honor the system and launch ceilings only.
+    pub(crate) fn stream_start_budget(&self, launch: u64) -> u64 {
+        capped_budget(self.system, launch, 0)
+    }
+
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -165,10 +186,13 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let pressure = PRESSURE_CAP.load(Relaxed);
+    l.figures = host.video_memory().map(|[system, used, ..]| {
+        let budget = capped_budget(system, asked, pressure);
+        Figures {
+            budget, system, used,
+            pressure_limited: budget < capped_budget(system, asked, 0),
+        }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -184,6 +208,13 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// System budget and launch-limited budget for the title's one-time pager
+/// initialization. A transient pressure ceiling must not become permanent
+/// through the title's proportional category budgets.
+pub(crate) fn stream_start_budgets() -> Option<(u64, u64)> {
+    figures().map(|f| (f.system, f.stream_start_budget(ASKED.load(Relaxed))))
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -236,7 +267,7 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    f.used.saturating_add(grown).saturating_add(bytes) <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -247,7 +278,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let may = f.used.saturating_add(PLACED_SINCE.load(Relaxed)).saturating_add(bytes) <= f.budget / 10 * 8;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -333,7 +364,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_now()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -344,7 +375,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.pressure_limited { " (memory-watch ceiling)" }
+        else if f.budget < f.system { " (--card-budget)" } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -357,4 +389,30 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod pressure_budget_tests {
+    use super::{Figures, capped_budget};
+
+    #[test]
+    fn stream_start_budget_excludes_temporary_pressure() {
+        let f = Figures { budget: 5800, system: 7000, pressure_limited: true, used: 5500 };
+        assert_eq!(f.stream_start_budget(0), 7000);
+        assert_eq!(f.stream_start_budget(6000), 6000);
+        assert_eq!(f.stream_start_budget(8000), 7000);
+        let unknown = Figures { budget: 0, system: 0, pressure_limited: false, used: 0 };
+        assert_eq!(unknown.stream_start_budget(6000), 0);
+    }
+
+    #[test]
+    fn pressure_never_raises_or_overwrites_a_launch_limit() {
+        assert_eq!(capped_budget(7000, 0, 0), 7000);
+        assert_eq!(capped_budget(7000, 6000, 0), 6000);
+        assert_eq!(capped_budget(7000, 0, 6300), 6300);
+        assert_eq!(capped_budget(7000, 6000, 6300), 6000);
+        assert_eq!(capped_budget(7000, 6000, 5800), 5800);
+        assert_eq!(capped_budget(5000, 6000, 5800), 5000);
+        assert_eq!(capped_budget(0, 6000, 5800), 0);
+    }
 }

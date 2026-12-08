@@ -463,3 +463,64 @@ fn page_boundary_shader_cache_replays_dispatch() {
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }
+
+// Run in separate processes with LARP_SHADER_OPT=127 and 255, sharing one
+// temporary cache. The same input is translated once per mask, then hits.
+#[cfg(test)]
+#[test]
+fn hoist_shader_cache_separates_masks() {
+    let Some(dir) = std::env::var_os("LARP_HOIST_TEST_FIXTURES") else { return };
+    let dir = PathBuf::from(dir);
+    let mask = larp_shader::emit::shader_opt();
+    assert!(matches!(mask, 127 | 255));
+    let dxil = std::fs::read(dir.join(format!("{mask}.dxil"))).unwrap();
+    let other = std::fs::read(dir.join(format!("{}.dxil", mask ^ 128))).unwrap();
+    assert_ne!(dxil, other);
+    let cache = Cache::open(dir.join("cache")).unwrap();
+    let before = counts();
+    let actual = cached(&cache, "shader.dxil", build(),
+        larp_shader::emit::host_uses_wave32(), false, &[0; 32], b"hoist fixture input", |_| {
+        Ok(HostShader {
+            stage: HwStage::Cs, dxil: dxil.clone(), user_data: vec![], samplers: vec![],
+            static_samplers: vec![], root_cbvs: vec![], root_srvs: vec![], root_uavs: vec![0],
+            root_indexed_views: vec![], half_views: vec![], half_accesses: 0,
+            lds_meetings: [0; 2], constant_reads: vec![], slot_views: vec![],
+        })
+    }).unwrap();
+    assert_eq!(actual.dxil, dxil);
+    let hit = std::env::var("LARP_HOIST_TEST_EXPECT_HIT").as_deref() == Ok("1");
+    assert_eq!(counts(), (before.0 + u64::from(hit), before.1 + u64::from(!hit)));
+    println!("HOIST_SHADER_CACHE mask={mask} hit={hit} build={}", blake3::Hash::from_bytes(*build()));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires isolated W32 identity test directory and explicit mode"]
+fn w32_dst_reads_separates_shader_cache_identity() {
+    let dir = PathBuf::from(std::env::var_os("LARP_W32_TEST_DIR").expect("test directory"));
+    let mode = std::env::var("LARP_W32_DST_READS").expect("test mode");
+    let key = *build();
+    let path = dir.join("shader-off.key");
+    match mode.as_str() {
+        "0" => std::fs::write(&path, key).expect("write off key"),
+        "1" => assert_ne!(std::fs::read(&path).expect("read off key").as_slice(), &key[..]),
+        _ => panic!("unexpected test mode"),
+    }
+    println!("W32_SHADER_IDENTITY mode={mode} key={}", blake3::Hash::from_bytes(key));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires isolated ISA identity test directory and explicit mode"]
+fn isa_exact_separates_shader_cache_identity() {
+    let dir = PathBuf::from(std::env::var_os("LARP_ISA_TEST_DIR").expect("test directory"));
+    let mode = std::env::var("LARP_ISA_EXACT").expect("test mode");
+    let key = *build();
+    let path = dir.join("shader-off.key");
+    match mode.as_str() {
+        "0" => std::fs::write(&path, key).expect("write off key"),
+        "1" => assert_ne!(std::fs::read(&path).expect("read off key").as_slice(), &key[..]),
+        _ => panic!("unexpected test mode"),
+    }
+    println!("ISA_SHADER_IDENTITY mode={mode} key={}", blake3::Hash::from_bytes(key));
+}

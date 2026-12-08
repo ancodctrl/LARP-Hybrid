@@ -561,6 +561,82 @@ mod tests {
         }
     }
 
+    // The production manifest's translation hash changes between masks;
+    // changed emitted bytes also change the real PSO blob name.
+    #[test]
+    fn hoist_manifest_and_pso_names_separate_masks() {
+        let Some(dir) = std::env::var_os("LARP_HOIST_TEST_FIXTURES") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let mask = larp_shader::emit::shader_opt();
+        assert!(matches!(mask, 127 | 255));
+        let mut p = parts();
+        p.translation = translation_settings();
+        let identity = p.identity();
+        let off = std::fs::read(dir.join("127.dxil")).unwrap();
+        let on = std::fs::read(dir.join("255.dxil")).unwrap();
+        let a = super::super::blobs::name("compute", b"fixture root", &[&off], "");
+        let b = super::super::blobs::name("compute", b"fixture root", &[&on], "");
+        assert_ne!(a, b);
+        let path = dir.join("manifest-127.bin");
+        if mask == 127 {
+            let bytes = encode(&identity, vec![(name(1), name(2))]);
+            assert!(decode(&bytes, &identity).is_some());
+            std::fs::write(path, bytes).unwrap();
+        } else {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(decode(&bytes, &identity).is_none());
+        }
+        println!("HOIST_MANIFEST mask={mask} identity={}; PSO_127={a} PSO_255={b}", blake3::Hash::from_bytes(identity));
+    }
+
+    #[test]
+    #[ignore = "requires isolated W32 identity test directory and explicit mode"]
+    fn w32_dst_reads_rejects_other_mode_manifest() {
+        let dir = PathBuf::from(std::env::var_os("LARP_W32_TEST_DIR").expect("test directory"));
+        let mode = std::env::var("LARP_W32_DST_READS").expect("test mode");
+        let mut p = parts();
+        p.translation = translation_settings();
+        let identity = p.identity();
+        let path = dir.join("manifest-off.bin");
+        match mode.as_str() {
+            "0" => {
+                let bytes = encode(&identity, vec![(name(1), name(2))]);
+                assert!(decode(&bytes, &identity).is_some());
+                std::fs::write(&path, bytes).expect("write off manifest");
+            }
+            "1" => {
+                let bytes = std::fs::read(&path).expect("read off manifest");
+                assert!(decode(&bytes, &identity).is_none());
+            }
+            _ => panic!("unexpected test mode"),
+        }
+        println!("W32_MANIFEST_IDENTITY mode={mode} key={}", blake3::Hash::from_bytes(identity));
+    }
+
+    #[test]
+    #[ignore = "requires isolated ISA identity test directory and explicit mode"]
+    fn isa_exact_rejects_other_mode_manifest() {
+        let dir = PathBuf::from(std::env::var_os("LARP_ISA_TEST_DIR").expect("test directory"));
+        let mode = std::env::var("LARP_ISA_EXACT").expect("test mode");
+        let mut p = parts();
+        p.translation = translation_settings();
+        let identity = p.identity();
+        let path = dir.join("manifest-off.bin");
+        match mode.as_str() {
+            "0" => {
+                let bytes = encode(&identity, vec![(name(1), name(2))]);
+                assert!(decode(&bytes, &identity).is_some());
+                std::fs::write(&path, bytes).expect("write off manifest");
+            }
+            "1" => {
+                let bytes = std::fs::read(&path).expect("read off manifest");
+                assert!(decode(&bytes, &identity).is_none());
+            }
+            _ => panic!("unexpected test mode"),
+        }
+        println!("ISA_MANIFEST_IDENTITY mode={mode} key={}", blake3::Hash::from_bytes(identity));
+    }
+
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);

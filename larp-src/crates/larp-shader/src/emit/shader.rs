@@ -793,13 +793,17 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_passes(super::shader_opt())
+    }
+
+    pub(super) fn finish_with_passes(mut self, passes: u32) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let passes = passes & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();

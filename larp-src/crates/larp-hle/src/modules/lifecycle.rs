@@ -244,7 +244,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 fn hook(hwnd: HWND) {
     #[cfg(windows)]
     {
-        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+        larp_gpu::on_presenter_message(Some(presenter_window_message));
     }
     if hwnd.is_null() {
         return;
@@ -309,16 +309,57 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// Owned popups are still top-level windows. GetParent also returns their
+/// owner, so use WS_CHILD instead. Only queried for a live WndProc HWND.
+fn is_top_level(hwnd: HWND) -> bool {
+    // SAFETY: the caller is handling a message for this window.
+    unsafe { (wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CHILD) == 0 }
+}
+
+fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if top_level => Some("window closed (WM_CLOSE)"),
+        _ => None,
+    }
+}
+
+/// The independent host presenter is also a top-level window. Use the same
+/// shutdown path there, before delegating other messages to the input handler.
+/// Both settings initialization and title subclassing install this callback.
+pub(crate) fn presenter_window_message(
+    hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM,
+) -> bool {
+    route_presenter_message(hwnd, message, wparam, lparam, |why| {
+        end_title(why, Box::new(|| {}));
+    }, super::gameinput::mouse::handle_window_message)
+}
+
+fn route_presenter_message(
+    hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM,
+    close: impl FnOnce(&'static str),
+    forward: impl FnOnce(HWND, u32, WPARAM, LPARAM) -> bool,
+) -> bool {
+    if let Some(why) = close_request(message, wparam, true) {
+        close(why);
+        true
+    } else {
+        forward(hwnd, message, wparam, lparam)
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // An external WM_CLOSE (CloseMainWindow or taskkill without /F) must
+    // suspend the title just like Alt+F4, rather than destroy its window
+    // while rendering continues (#2035). Child-window WM_CLOSE is its own.
+    let top_level = message == wm::WM_CLOSE && is_top_level(hwnd);
+    if let Some(why) = close_request(message, wparam, top_level) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -523,6 +564,38 @@ mod wndproc_tests {
     }
 
     #[test]
+    fn external_close_classification_preserves_child_and_non_close_messages() {
+        assert_eq!(close_request(wm::WM_CLOSE, 0, true), Some("window closed (WM_CLOSE)"));
+        assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 4, true), Some("window closed"));
+        // Preserve the pre-existing SC_CLOSE behavior even for a child window.
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false), Some("window closed"));
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), None);
+        assert_eq!(close_request(wm::WM_NCDESTROY, 0, true), None);
+    }
+
+    #[test]
+    fn presenter_close_is_consumed_and_other_messages_are_forwarded() {
+        let hwnd = 0x1234usize as HWND;
+        for (message, wparam, why) in [
+            (wm::WM_CLOSE, 0, "window closed (WM_CLOSE)"),
+            (wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 3, "window closed"),
+        ] {
+            let mut received = None;
+            assert!(route_presenter_message(hwnd, message, wparam, 0,
+                |reason| received = Some(reason), |_, _, _, _| panic!("close was forwarded")));
+            assert_eq!(received, Some(why));
+        }
+        for consumed in [false, true] {
+            assert_eq!(route_presenter_message(hwnd, CUSTOM_MSG, 42, -3,
+                |_| panic!("not a close"), |h, m, w, l| {
+                    assert_eq!((h, m, w, l), (hwnd, CUSTOM_MSG, 42, -3));
+                    consumed
+                }), consumed);
+        }
+    }
+
+    #[test]
     fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
         PAINT_COUNT.store(0, Ordering::SeqCst);
         CUSTOM_COUNT.store(0, Ordering::SeqCst);
@@ -583,6 +656,26 @@ mod wndproc_tests {
         // SAFETY: valid HWND we own.
         assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
+
+        // WM_CLOSE to an actual child must be forwarded, not shut down
+        // the process; an owned popup is not a child.
+        assert!(is_top_level(hwnd));
+        let child = CreateWindowExA(0, class_name.as_ptr().cast(), c"child".as_ptr().cast(),
+            wm::WS_CHILD, 0, 0, 32, 32, hwnd, std::ptr::null_mut(), instance, std::ptr::null());
+        assert!(!child.is_null());
+        assert!(!is_top_level(child));
+        let popup = CreateWindowExA(0, class_name.as_ptr().cast(), c"popup".as_ptr().cast(),
+            wm::WS_POPUP, 0, 0, 32, 32, hwnd, std::ptr::null_mut(), instance, std::ptr::null());
+        assert!(!popup.is_null());
+        assert!(is_top_level(popup));
+        // SAFETY: windows are owned by this thread; do not close the popup via
+        // WM_CLOSE because that deliberately invokes process shutdown.
+        unsafe {
+            wm::SendMessageW(child, wm::WM_CLOSE, 0, 0);
+            assert_eq!(wm::IsWindow(child), 0);
+            assert_ne!(wm::DestroyWindow(popup), 0);
+        }
+        assert!(!TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&(child as usize)));
 
         // Destroying the window removes its entry on WM_NCDESTROY.
         // SAFETY: valid HWND we own.

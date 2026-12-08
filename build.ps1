@@ -83,7 +83,7 @@ if (Test-Path -LiteralPath $shaderSrc) {
 Copy-Item -LiteralPath (Join-Path $src 'LICENSE') -Destination (Join-Path $OutDir 'LICENSE') -Force
 $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 $cpu = if ($NativeCpu) { 'native (build machine instruction set)' } else { 'portable' }
-@("LARP-Hybrid v13.0 (larp.exe) built locally from source on $stamp", "CPU code generation: $cpu") |
+@("LARP-Hybrid v14.0-rc.1 (larp.exe) built locally from source on $stamp", "CPU code generation: $cpu") |
     Set-Content -LiteralPath (Join-Path $OutDir 'BUILD.txt') -Encoding UTF8
 
 Write-Host ''

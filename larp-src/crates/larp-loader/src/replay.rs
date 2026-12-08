@@ -62,6 +62,8 @@ thread_local! {
     /// Detoured functions under way on this thread with the flag 0, and the
     /// index byte the thread had before its first added run.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Added slots captured by the outermost begin, paired with its loop count.
+    static ADDED_SNAPSHOT: Cell<usize> = const { Cell::new(0) };
     static INDEX_WAS: Cell<u8> = const { Cell::new(0) };
     /// The thread's two bytes are an added slot's now.
     static FAKED: Cell<bool> = const { Cell::new(false) };
@@ -103,14 +105,20 @@ extern "C" fn begin(entry: *const Entry) -> u32 {
     if depth > 0 {
         return 0;
     }
-    ADDED_COUNT.load(Ordering::Relaxed) as u32
+    let count = ADDED_COUNT.load(Ordering::Acquire);
+    ADDED_SNAPSHOT.set(count);
+    count as u32
+}
+
+fn replay_slot(left: u32) -> Option<usize> {
+    if left == 0 { return None; }
+    ADDED_SNAPSHOT.get().checked_sub(left as usize).filter(|&slot| slot < MAX_ADDED)
 }
 
 /// Before each added run (`left` of them still to make, this one counted):
 /// the thread's bytes say it records for that slot.
 extern "C" fn pass(_entry: *const Entry, left: u32) {
-    let count = ADDED_COUNT.load(Ordering::Relaxed);
-    let Some(slot) = count.checked_sub(left as usize) else { return };
+    let Some(slot) = replay_slot(left) else { return };
     let block = block();
     // SAFETY: the title's TLS block of this thread, which a thread running
     // title code has, at the offsets of the title's two bytes.
@@ -145,7 +153,11 @@ extern "C" fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
     if dirty == 0 {
-        DEPTH.set(DEPTH.get() - 1);
+        let depth = DEPTH.get() - 1;
+        DEPTH.set(depth);
+        if depth == 0 {
+            ADDED_SNAPSHOT.set(0);
+        }
         return;
     }
     for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
@@ -192,11 +204,16 @@ std::arch::global_asm!(
         .seh_proc larp_replay_thunk
     larp_replay_thunk:
         mov rax, gs:[0x58]
+        test rax, rax
+        jz 5f
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
+        test rax, rax
+        jz 5f
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
         je 2f
+    5:
         jmp qword ptr [r11]
     2:
         push rbp
@@ -418,4 +435,91 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn replay_passes_use_outer_begin_snapshot_even_if_slots_grow() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let entry = Entry { original: AtomicUsize::new(0), dirty: 0 };
+        let previous = ADDED_COUNT.swap(2, Ordering::AcqRel);
+        assert_eq!(begin(&entry), 2);
+        ADDED_COUNT.store(4, Ordering::Release);
+        assert_eq!([replay_slot(2), replay_slot(1), replay_slot(0), replay_slot(3)],
+                   [Some(0), Some(1), None, None]);
+        // Nested flag-zero calls do not capture a different count or clear it.
+        assert_eq!(begin(&entry), 0);
+        end(&entry);
+        assert_eq!(replay_slot(1), Some(1));
+        end(&entry);
+        assert_eq!(DEPTH.get(), 0);
+        assert_eq!(replay_slot(1), None);
+        assert_eq!(begin(&entry), 4);
+        assert_eq!(replay_slot(1), Some(3));
+        end(&entry);
+        ADDED_COUNT.store(previous, Ordering::Release);
+    }
+
+    #[test]
+    fn replay_snapshot_covers_zero_and_maximum_slots() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let entry = Entry { original: AtomicUsize::new(0), dirty: 0 };
+        let previous = ADDED_COUNT.swap(0, Ordering::AcqRel);
+        assert_eq!(begin(&entry), 0);
+        ADDED_COUNT.store(MAX_ADDED, Ordering::Release);
+        assert_eq!(replay_slot(1), None);
+        end(&entry);
+        assert_eq!(begin(&entry), MAX_ADDED as u32);
+        for left in 1..=MAX_ADDED as u32 {
+            assert_eq!(replay_slot(left), Some(MAX_ADDED - left as usize));
+        }
+        assert_eq!(replay_slot(0), None);
+        assert_eq!(replay_slot(MAX_ADDED as u32 + 1), None);
+        end(&entry);
+        ADDED_COUNT.store(previous, Ordering::Release);
+    }
+
+    // Native test entry: the second Win64 argument holds Entry instead of the
+    // stub's baked immediate. Tail jump leaves the caller's ABI intact.
+    std::arch::global_asm!(
+        ".globl larp_test_replay_tail",
+        "larp_test_replay_tail:",
+        "mov r11, rdx",
+        "jmp larp_replay_thunk",
+    );
+    unsafe extern "system" {
+        fn larp_test_replay_tail(value: u64, entry: *const Entry) -> u64;
+    }
+
+    #[test]
+    fn replay_thunk_bypasses_missing_tls_block_and_recording_thread() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        extern "system" fn original(value: u64, _: *const Entry) -> u64 { value + 7 }
+        let entry = Entry { original: AtomicUsize::new(original as *const () as usize), dirty: 0 };
+        let array: usize;
+        // Read the actual TEB pointer without modifying it or any OS TLS slot.
+        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+        assert_ne!(array, 0, "native test process must have a TLS array");
+        let missing = 0usize;
+        let recording = [1u8, 0];
+        let present = recording.as_ptr() as usize;
+        let old_slot = TLS_SLOT.load(Ordering::Relaxed);
+        let old_flag = FLAG_AT.swap(0, Ordering::Relaxed);
+        // The thunk's addition selects a test-owned pointer on the stack;
+        // this does not replace or write any actual Windows TLS entry.
+        TLS_SLOT.store((&missing as *const usize as usize).wrapping_sub(array), Ordering::Relaxed);
+        let a = unsafe { larp_test_replay_tail(35, &entry) };
+        TLS_SLOT.store((&present as *const usize as usize).wrapping_sub(array), Ordering::Relaxed);
+        let b = unsafe { larp_test_replay_tail(93, &entry) };
+        TLS_SLOT.store(old_slot, Ordering::Relaxed);
+        FLAG_AT.store(old_flag, Ordering::Relaxed);
+        assert_eq!((a, b), (42, 100));
+        assert_eq!(DEPTH.get(), 0);
+    }
 }

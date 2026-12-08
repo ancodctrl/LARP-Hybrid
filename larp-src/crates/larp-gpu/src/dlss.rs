@@ -310,6 +310,42 @@ pub fn answers() -> bool {
     wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
 }
 
+/// Optional DLSS input crop (#2111, scratchyone, via DelusionFix v1.7.0).
+/// Keep the title's allocations and alignment intact; only the active image
+/// rectangle is adjusted. Read once, as with the other NGX startup options.
+fn crop_padding_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+fn crop_padding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crop_padding_enabled(std::env::var("LARP_DLSS_CROP_PADDING").ok().as_deref()))
+}
+
+/// Remove at most one grid line, and only if the resulting image has exactly
+/// the output aspect ratio at whole-pixel dimensions. Never enlarge a side or
+/// infer a crop when neither axis can be corrected unambiguously.
+fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    let [rw, rh] = render.map(u64::from);
+    let [ow, oh] = output.map(u64::from);
+    if rw == 0 || rh == 0 || ow == 0 || oh == 0 {
+        return render;
+    }
+    // Products of two u32 values fit u64. Only cast a quotient that is
+    // strictly smaller than the original side, so it also fits u32.
+    let padding = |side: u64, exact: u64, of: u64| {
+        let n = exact / of;
+        (exact % of == 0 && n > 0 && n < side && side - n <= GRID as u64).then(|| n as u32)
+    };
+    if let Some(height) = padding(rh, rw * oh, ow) {
+        return [render[0], height];
+    }
+    if let Some(width) = padding(rw, rh * ow, oh) {
+        return [width, render[1]];
+    }
+    render
+}
+
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
@@ -1642,6 +1678,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    // FSR returned above. For DLSS, pass the same active rectangle to NGX
+    // and the frame generator; leave title allocations, max_render, F10 and
+    // original dispatch diagnostics untouched. Motion scale and jitter remain
+    // the values supplied by the title, in render pixels.
+    let title_render = render;
+    let render = if crop_padding() { crop_grid_padding(title_render, upscale) } else { title_render };
+    if render != title_render {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                title = format_args!("{}x{}", title_render[0], title_render[1]),
+                render = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                "DLSS: cropped grid padding from the active input rectangle (said once)"
+            );
+        }
+    }
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1802,6 +1855,45 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 #[cfg(test)]
 mod tests {
     use super::{History, parse_negate_jitter, parse_preset};
+
+    #[test]
+    fn crop_padding_is_explicit_and_defaults_off() {
+        use super::crop_padding_enabled;
+        for value in [None, Some(""), Some("0"), Some("false"), Some("yes"), Some("invalid")] {
+            assert!(!crop_padding_enabled(value));
+        }
+        for value in ["1", "on", "true", " 1 "] {
+            assert!(crop_padding_enabled(Some(value)));
+        }
+    }
+
+    #[test]
+    fn crop_padding_preserves_f10_allocations_and_crops_only_whole_pixels() {
+        use super::crop_grid_padding;
+        let output = [1920, 1080];
+        // RC5's actual aligned resolutions, including Ultra Quality.
+        for (input, expected) in [
+            ([1440, 816], [1440, 810]),
+            ([1536, 864], [1536, 864]),
+            ([1632, 912], [1632, 912]),
+            ([1728, 976], [1728, 972]),
+            ([1472, 832], [1472, 828]),
+        ] {
+            assert_eq!(crop_grid_padding(input, output), expected);
+            assert_eq!(crop_grid_padding(expected, output), expected);
+        }
+        assert_eq!(crop_grid_padding([1920, 1088], [3840, 2160]), [1920, 1080]);
+        assert_eq!(crop_grid_padding([1536, 656], [2560, 1080]), [1536, 648]);
+        assert_eq!(crop_grid_padding([1936, 1080], [3840, 2160]), [1920, 1080]);
+        assert_eq!(crop_grid_padding([1712, 960], [2560, 1440]), [1712, 960]);
+        assert_eq!(crop_grid_padding([1000, 576], [2560, 1440]), [1000, 576]);
+        assert_eq!(crop_grid_padding([1920, 1200], [3840, 2160]), [1920, 1200]);
+        assert_eq!(crop_grid_padding([1920, 1072], [3840, 2160]), [1920, 1072]);
+        assert_eq!(crop_grid_padding([0, 1088], [3840, 2160]), [0, 1088]);
+        assert_eq!(crop_grid_padding([1920, 1088], [0, 0]), [1920, 1088]);
+        assert_eq!(crop_grid_padding([u32::MAX, u32::MAX], [u32::MAX, u32::MAX]), [u32::MAX, u32::MAX]);
+        assert_eq!(crop_grid_padding([u32::MAX, 1], [1, u32::MAX]), [u32::MAX, 1]);
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

@@ -7,7 +7,8 @@
 //! streamed textures or system-memory staging buffers, causing eviction stalls
 //! when hot frame resources are paged out across PCIe.
 //!
-//! This module assigns a four-tier priority hierarchy strictly within D3D12's
+//! This module classifies allocations into four tiers and requests two elevated
+//! priorities strictly within D3D12's
 //! guaranteed non-privileged range (`LOW`..=`HIGH`; `MAXIMUM` is avoided per
 //! Microsoft's D3D12 guidance because it is not guaranteed on all systems):
 //!
@@ -19,8 +20,8 @@
 //!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.
 //! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
 //!   sampled textures, so WDDM trims cold streamed textures before hot targets.
-//! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
-//!   system-memory upload, read-back, and shared staging heaps/buffers.
+//! - [`Priority::Low`]: system-memory upload, read-back, and shared staging
+//!   heaps/buffers, left at their default NORMAL priority (DelusionFix 1.7.0).
 //!
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
@@ -52,7 +53,7 @@ pub(crate) enum Priority {
     /// buffers (strictly above WDDM `NORMAL`, below `Critical`).
     Elevated,
     /// System-memory upload, read-back, and shared staging allocations
-    /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
+    /// (classified as Low, left at the default NORMAL priority).
     Low,
 }
 
@@ -139,23 +140,43 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
-/// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
-/// placed inside it).
-pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
+/// Outcome of a priority request; not a guarantee of physical residency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Applied,
+    /// No priority request was made for a newly created staging allocation.
+    UntouchedNormal,
+    Disabled,
+    Unsupported,
+    Rejected,
 }
 
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
+/// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
+/// placed inside it). Never changes heap ownership or makes it resident.
+pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) -> Outcome {
+    if !enabled() {
+        return Outcome::Disabled;
+    }
+    if !SUPPORTED.load(Ordering::Relaxed) {
+        return Outcome::Unsupported;
+    }
+    let Ok(pageable) = heap.cast::<ID3D12Pageable>() else {
+        return Outcome::Unsupported;
+    };
+    set_pageable(device, &pageable, priority)
+}
+
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> Outcome {
+    // DelusionFix 1.7.0: do not demote system-memory upload/read-back/staging.
+    // All callers supply newly created allocations; no request is needed.
+    if priority == Priority::Low {
+        return Outcome::UntouchedNormal;
+    }
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
         }
-        return;
+        return Outcome::Unsupported;
     };
     let objects = [Some(pageable.clone())];
     let priorities = [priority.raw()];
@@ -164,11 +185,13 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     match result {
         Ok(()) => {
             COUNTS[priority.bucket()].fetch_add(1, Ordering::Relaxed);
+            Outcome::Applied
         }
         Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
             if SUPPORTED.swap(false, Ordering::Relaxed) {
                 tracing::info!(error = %e, "residency: SetResidencyPriority unsupported; leaving default priorities");
             }
+            Outcome::Unsupported
         }
         Err(e) => {
             COUNTS[3].fetch_add(1, Ordering::Relaxed);
@@ -176,6 +199,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
             }
+            Outcome::Rejected
         }
     }
 }
@@ -206,7 +230,8 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{Outcome, Priority, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -255,12 +280,20 @@ mod tests {
 
     #[test]
     #[ignore = "requires a D3D12 device"]
-    fn set_residency_priority_succeeds_for_all_tiers_on_hardware() {
+    fn set_residency_priorities_keep_staging_normal_on_rtx3070() {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.expect("DXGI factory missing");
         let mut device: Option<ID3D12Device> = None;
-        // SAFETY: plain device creation on the default adapter.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
-            .expect("D3D12CreateDevice failed");
-        let device = device.expect("D3D12 device missing");
+        for index in 0..32 {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+            let desc = unsafe { adapter.GetDesc1() }.expect("adapter description missing");
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            if desc.VendorId == 0x10de && String::from_utf16_lossy(&desc.Description[..end]) == "NVIDIA GeForce RTX 3070" {
+                unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) }
+                    .expect("D3D12CreateDevice failed");
+                break;
+            }
+        }
+        let device = device.expect("RTX 3070 device missing");
 
         let before = counts();
 
@@ -292,7 +325,7 @@ mod tests {
         .expect("CreateCommittedResource (default) failed");
         set_resource(&device, uav_buf.as_ref().unwrap(), Priority::Elevated);
 
-        // 2. Committed UPLOAD buffer -> Low.
+        // 2. Committed UPLOAD buffer and UPLOAD heap -> no priority request.
         let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let upload_desc = D3D12_RESOURCE_DESC { Flags: Default::default(), ..uav_desc };
         let mut upload_buf: Option<ID3D12Resource> = None;
@@ -308,7 +341,19 @@ mod tests {
             )
         }
         .expect("CreateCommittedResource (upload) failed");
+        let before_staging = counts();
         set_resource(&device, upload_buf.as_ref().unwrap(), Priority::Low);
+        assert_eq!(counts(), before_staging, "upload resource must not request a priority");
+        let staging_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 65536,
+            Properties: upload_heap,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut staging: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&staging_desc, &mut staging) }.expect("CreateHeap (upload) failed");
+        assert_eq!(set_heap(&device, staging.as_ref().unwrap(), Priority::Low), Outcome::UntouchedNormal);
+        assert_eq!(counts(), before_staging, "upload heap must not request a priority");
 
         // 3. Card ID3D12Heap -> Critical.
         let heap_desc = D3D12_HEAP_DESC {
@@ -320,12 +365,13 @@ mod tests {
         let mut card_heap: Option<ID3D12Heap> = None;
         // SAFETY: plain heap creation.
         unsafe { device.CreateHeap(&heap_desc, &mut card_heap) }.expect("CreateHeap failed");
-        set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical);
+        assert_eq!(set_heap(&device, card_heap.as_ref().unwrap(), Priority::Critical), Outcome::Applied);
 
         let after = counts();
         assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
         assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
-        assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
+        assert_eq!(after[2] - before[2], 0, "staging remains at its default priority");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+        println!("RESIDENCY_RTX3070: before={before:?}; after={after:?}; staging untouched");
     }
 }

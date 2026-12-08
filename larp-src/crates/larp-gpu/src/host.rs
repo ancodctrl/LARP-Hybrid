@@ -25,6 +25,8 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
+
+mod background;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 /// Resource states without the console's own bits (compression hints from
@@ -1219,6 +1221,12 @@ fn sweep() {
             .is_err()
     {
         return;
+    }
+    crate::descriptor::kept_audit::sweep();
+    // The caller holds the submission lock. Unlike resource retirement,
+    // rewriting a directly indexed descriptor must not race GPU execution.
+    if crate::descriptor::kept_sweep::on() && !flying() && finished() >= started() {
+        crate::descriptor::kept_sweep::sweep();
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
@@ -3100,17 +3108,12 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = create_host_device()?;
+        background::configure(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -5782,8 +5785,8 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A retained fence signalled behind the flights before it.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -5822,16 +5825,34 @@ struct Line {
 // into; touched under the lock.
 unsafe impl Send for Line {}
 
-static LINE: Mutex<Line> = Mutex::new(Line {
-    line: Vec::new(),
-    written: Vec::new(),
-    by_copy: Vec::new(),
-    lists: 0,
-    settling: false,
-    poke: false,
-    landed: Vec::new(),
-    in_hand: Vec::new(),
-});
+impl Line {
+    const fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
+        if self.line.is_empty() && !self.settling {
+            return false;
+        }
+        self.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
+        true
+    }
+}
+
+fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
+    crate::fence::set(fence.as_this(), value);
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -6839,15 +6860,14 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !line.push_signal(fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6855,6 +6875,56 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+#[cfg(test)]
+mod late_signal_tests {
+    use super::{Late, Line, settle_late_signal};
+    use crate::object::{self, S_OK, This};
+
+    #[test]
+    fn late_signal_retains_fence_until_settled_or_dropped() {
+        let make_fence = || -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(crate::fence::create(std::ptr::null(), 0, 0,
+                &crate::fence::FENCE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let refs = |obj: This| -> u32 {
+            object::add_ref(obj);
+            release_com(obj)
+        };
+        let mut line = Line::new();
+        let (f1, f2, f3) = (make_fence(), make_fence(), make_fence());
+        assert!(!line.push_signal(f1, 7));
+        assert_eq!(refs(f1), 1);
+        line.settling = true;
+        assert!(line.push_signal(f1, 7));
+        assert_eq!(refs(f1), 2);
+        assert!(line.push_signal(f2, 9));
+        assert_eq!(refs(f2), 2);
+        assert_eq!(release_com(f1), 1);
+        assert_eq!(crate::fence::value(f1), 0);
+        for item in line.line.drain(..) {
+            match item {
+                Late::Signal(fence, value) => settle_late_signal(fence, value),
+                _ => unreachable!("only Late::Signal items queued"),
+            }
+        }
+        assert_eq!(crate::fence::value(f2), 9);
+        assert_eq!(refs(f2), 1);
+        assert_eq!(release_com(f2), 0);
+        assert!(line.push_signal(f3, 11));
+        assert_eq!(refs(f3), 2);
+        line.line.clear();
+        assert_eq!(refs(f3), 1);
+        assert_eq!(release_com(f3), 0);
+    }
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -9855,7 +9925,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => settle_late_signal(fence, value),
             }
         }
         if last > 0 {
@@ -11435,9 +11505,16 @@ impl Host {
             if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
                 && fault.PageFaultVA != 0
             {
-                let va = fault.PageFaultVA;
+                let raw = fault.PageFaultVA;
+                // The runtime can report a sign-extended GPU address cut to 48 bits (#2484).
+                let va = sign_extended_fault(raw).unwrap_or(raw);
                 fault_va = Some(va);
-                text.push_str(&format!("; page fault at {va:#x}"));
+                text.push_str(&format!("; page fault at {raw:#x}"));
+                if va != raw {
+                    text.push_str(&format!(
+                        " (read as {va:#x}: the runtime gave the address without its sign-extended top 16 bits)"
+                    ));
+                }
                 for (what, head) in [
                     ("inside", fault.pHeadExistingAllocationNode),
                     ("inside freed", fault.pHeadRecentFreedAllocationNode),
@@ -14824,6 +14901,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::memwatch::start();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -17847,16 +17925,28 @@ fn last_notes(runs: &[&HostList]) -> String {
     text
 }
 
+/// Recover the sign-extended address from a 48-bit truncated DRED fault.
+/// Intel's runtime reports 0xb80210040000 for 0xffffb80210040000 (#2246).
+/// As in upstream #2484, bit 47 set with all higher bits clear identifies
+/// the truncated form. Other addresses are left alone.
+fn sign_extended_fault(va: u64) -> Option<u64> {
+    (va >> 47 == 1).then_some(va | 0xffff_0000_0000_0000)
+}
+
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
-    let end = start + bytes;
+    // Compare relative offsets instead of constructing an exclusive end
+    // that could overflow for a high canonical GPU address.
     if va < start {
         format!(" (fault {:#x} below its source)", start - va)
-    } else if va < end {
-        format!(" (fault at source +{:#x})", va - start)
     } else {
-        format!(" (fault {:#x} past its source's end)", va - end)
+        let offset = va - start;
+        if offset < bytes {
+            format!(" (fault at source +{offset:#x})")
+        } else {
+            format!(" (fault {:#x} past its source's end)", offset - bytes)
+        }
     }
 }
 
@@ -19123,5 +19213,45 @@ mod nvidia_driver_version_tests {
             Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
             61_664
         );
+    }
+}
+
+#[cfg(test)]
+mod fault_address_tests {
+    use super::{fault_in, sign_extended_fault};
+
+    #[test]
+    fn a_fault_cut_to_48_bits_reads_as_the_sign_extended_address() {
+        assert_eq!(sign_extended_fault(0xb802_1004_0000), Some(0xffff_b802_1004_0000));
+        assert_eq!(sign_extended_fault(0x8000_0000_0000), Some(0xffff_8000_0000_0000));
+        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
+    }
+
+    #[test]
+    fn other_faults_are_taken_as_they_are() {
+        for va in [0, 0x1_2345_6000, 0x7fff_ffff_ffff, 0xffff_b802_1004_0000, 0x1_8000_0000_0000] {
+            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
+        }
+    }
+
+    #[test]
+    fn the_extended_fault_lands_inside_the_source_it_was_cut_from() {
+        let source = (0xffff_b802_1000_0000, 0x10_0000);
+        let raw = 0xb802_1004_0000;
+        assert!(fault_in(raw, source).ends_with("below its source)"));
+        assert_eq!(fault_in(sign_extended_fault(raw).unwrap_or(raw), source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn fault_range_comparisons_never_overflow_at_high_addresses() {
+        assert_eq!(fault_in(0xf, (0x10, 4)), " (fault 0x1 below its source)");
+        assert_eq!(fault_in(0x10, (0x10, 4)), " (fault at source +0x0)");
+        assert_eq!(fault_in(0x13, (0x10, 4)), " (fault at source +0x3)");
+        assert_eq!(fault_in(0x14, (0x10, 4)), " (fault 0x0 past its source's end)");
+        assert_eq!(fault_in(0x15, (0x10, 4)), " (fault 0x1 past its source's end)");
+        assert_eq!(fault_in(0x10, (0x10, 0)), " (fault 0x0 past its source's end)");
+        assert_eq!(fault_in(u64::MAX, (u64::MAX - 3, 4)), " (fault at source +0x3)");
+        assert_eq!(fault_in(u64::MAX, (u64::MAX, 1)), " (fault at source +0x0)");
+        assert_eq!(fault_in(u64::MAX, (u64::MAX - 4, 4)), " (fault 0x0 past its source's end)");
     }
 }

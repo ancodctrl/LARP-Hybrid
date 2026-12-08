@@ -3146,7 +3146,8 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
 /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
 /// the landing gear). Move keys that are not flight
-/// keys still move the left stick; LMB / RMB stay RT / LT.
+/// keys still move the left stick; LMB / RMB stay RT / LT unless claimed by
+/// a flight binding.
 #[allow(clippy::too_many_arguments)]
 fn apply_flight_overrides(
     cfg: &Bindings,
@@ -3188,16 +3189,32 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// Evaluates a configured trigger and its hard mouse-button fallback. A
+/// flight-owned key or button cannot also drive a generic trigger while flying.
+fn trigger_for_seat(
+    keys: &[KeyState], mb: u32, vk: u8, hard_bit: u32, hard_vk: u8,
+    flying: bool, flight: &FlightBinds,
+) -> f32 {
+    if !(flying && flight.claims(vk)) && bound_vk_held(keys, mb, vk) {
+        1.0
+    } else if !is_mouse_vk(vk) && !(flying && flight.claims(hard_vk)) && mb & hard_bit != 0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// I/J/K/L right-stick fallback, excluding pilot-seat flight bindings.
+fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
+    let axis = |vk: u8| -> f32 {
+        if !(flying && flight.claims(vk)) && key_held(keys, vk) { 1.0 } else { 0.0 }
+    };
+    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -3265,21 +3282,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= RIGHT;
     }
 
-    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
-    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
-    // is not itself bound to a mouse button, so rebinding a trigger frees
-    // the mouse button it used to own.
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) {
-            1.0
-        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+    // Rebinding a trigger to a mouse button frees its hard fallback; a
+    // pilot-seat flight binding also owns its key or button exclusively.
+    let mut left_trigger = trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+    let mut right_trigger = trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -3375,7 +3381,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -4213,6 +4219,40 @@ mod tests {
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
         assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn flight_claimed_mouse_trigger_and_ijkl_do_not_bleed_into_throttle_or_camera() {
+        let cfg = build_bindings(&parse_ini_text(
+            "rt = X\nlt = Z\nflight_pitch_down = I\nflight_pitch_up = K\nflight_roll_left = A, J\nflight_roll_right = D, L\nflight_yaw_left = X\nflight_fire = SPACE, MOUSE1\n",
+        ));
+        let rt = |keys: &[KeyState], mb, flying| trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        assert_eq!(rt(&[], MB_LEFT, false), 1.0);
+        assert_eq!(rt(&[ks(b'X')], 0, false), 1.0);
+        assert_eq!(rt(&[], MB_LEFT, true), 0.0);
+        assert_eq!(rt(&[ks(b'X')], 0, true), 0.0);
+        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
+        assert_eq!(fly(&cfg, &[], MB_LEFT).0, RIGHT_SHOULDER);
+        assert_eq!(fly(&cfg, &[ks(b'X')], 0).0, X);
+        for (vk, expected) in [(b'I', (0.0, 1.0)), (b'J', (-1.0, 0.0)), (b'K', (0.0, -1.0)), (b'L', (1.0, 0.0))] {
+            assert_eq!(ijkl_right_stick(&[ks(vk)], false, &cfg.flight), expected);
+            assert_eq!(ijkl_right_stick(&[ks(vk)], true, &cfg.flight), (0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn flight_trigger_rebinding_preserves_unclaimed_inputs_and_explicit_throttle() {
+        let cfg = build_bindings(&parse_ini_text("rt = Mouse4\nlt = Z\nflight_fire = Mouse4\nflight_throttle_down = Mouse2\nflight_pitch_down = I\n"));
+        let rt = |mb, flying| trigger_for_seat(&[], mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        assert_eq!(rt(MB_X1, false), 1.0);
+        assert_eq!(rt(MB_X1, true), 0.0);
+        assert_eq!(rt(MB_LEFT, false), 0.0);
+        assert_eq!(rt(MB_LEFT, true), 0.0);
+        assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 0.0);
+        assert_eq!(fly(&cfg, &[], MB_RIGHT).1, 1.0);
+        assert_eq!(ijkl_right_stick(&[ks(b'I'), ks(b'L')], true, &cfg.flight), (1.0, 0.0));
+        let (x,y) = ijkl_right_stick(&[ks(b'I'), ks(b'L')], false, &cfg.flight);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-6);
     }
 
     #[test]

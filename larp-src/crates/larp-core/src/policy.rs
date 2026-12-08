@@ -85,18 +85,21 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
                 }
                 return Ok(normalize(&out));
             }
-            Err(source) => match (existing.parent(), existing.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_os_string());
-                    existing = parent;
+            Err(source) => {
+                let mut components = existing.components();
+                match components.next_back() {
+                    Some(c @ (Component::Normal(_) | Component::ParentDir | Component::CurDir)) => {
+                        rest.push(c.as_os_str().to_os_string());
+                        existing = components.as_path();
+                    }
+                    _ => {
+                        return Err(PolicyError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        });
+                    }
                 }
-                _ => {
-                    return Err(PolicyError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-            },
+            }
         }
     }
 }
@@ -114,4 +117,66 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Use a unique, non-existing component without creating any game-derived
+    // data or modifying the source tree.
+    fn missing_component() -> String {
+        format!(
+            "larp-policy-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    #[test]
+    fn resolves_parent_dir_in_nonexistent_outside_path() {
+        let root = std::env::temp_dir();
+        let missing = root.join(missing_component());
+        assert!(!missing.exists());
+        let path = missing.join("nested").join("..").join("cache");
+        assert_eq!(
+            resolve(&path).unwrap(),
+            root.canonicalize().unwrap().join(missing.file_name().unwrap()).join("cache")
+        );
+        assert!(ensure_outside_repo(&path).is_ok());
+    }
+
+    #[test]
+    fn rejects_parent_dir_resolving_inside_repo() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let missing = root.join(missing_component());
+        assert!(!missing.exists());
+        let path = missing.join("nested").join("..").join("inside");
+        assert_eq!(
+            resolve(&path).unwrap(),
+            root.canonicalize().unwrap().join(missing.file_name().unwrap()).join("inside")
+        );
+        assert!(matches!(
+            ensure_outside_repo(&path),
+            Err(PolicyError::InsideRepo { .. })
+        ));
+    }
+
+    #[test]
+    fn resolves_multiple_parent_components_and_preserves_normal_tail() {
+        let root = std::env::temp_dir();
+        let missing = root.join(missing_component());
+        assert!(!missing.exists());
+        let path = missing.join("a/b/../../cache/./pipelines");
+        let expected = root.canonicalize().unwrap()
+            .join(missing.file_name().unwrap())
+            .join("cache")
+            .join("pipelines");
+        assert_eq!(resolve(&path).unwrap(), expected);
+        let ordinary = missing.join("cache").join("pipelines");
+        assert_eq!(resolve(&ordinary).unwrap(), expected);
+    }
 }

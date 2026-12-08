@@ -53,8 +53,9 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             return Err(("unc".into(), host_of(rest.trim_start_matches("UNC\\"))));
         }
         text.clone()
-    } else if let Some(rest) = text.strip_prefix(r"\\").or_else(|| text.strip_prefix("//")) {
-        return Err(("unc".into(), host_of(rest)));
+    } else if leading_separators(&text) >= 2 {
+        // Windows treats either slash as a path separator, including mixed pairs.
+        return Err(("unc".into(), host_of(&text[leading_separators(&text)..])));
     } else if drive(&text) {
         text.clone()
     } else if let Some((scheme, rest)) = text.split_once(':').filter(|(s, _)| {
@@ -77,7 +78,13 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
             }
             None => rest,
         };
-        let path = percent_decode(path.trim_start_matches(['/', '\\'])).replace('/', "\\");
+        // Decode before counting separators so escaped slashes cannot hide UNC.
+        let decoded = percent_decode(path);
+        let leading_seps = leading_separators(&decoded);
+        if leading_seps >= 2 {
+            return Err(("unc".into(), host_of(&decoded[leading_seps..])));
+        }
+        let path = decoded[leading_seps..].replace('/', "\\");
         if !drive(&path) {
             // A local file without a drive: the host resolves it as is.
             return Ok(with_nul(url));
@@ -89,6 +96,10 @@ fn local(url: &[u16]) -> Result<Vec<u16>, (String, String)> {
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
     Ok(files::translate(&wide).unwrap_or_else(|| with_nul(&wide)))
+}
+
+fn leading_separators(s: &str) -> usize {
+    s.bytes().take_while(|&b| b == b'/' || b == b'\\').count()
 }
 
 fn with_nul(s: &[u16]) -> Vec<u16> {
@@ -460,5 +471,65 @@ pub(crate) fn module() -> HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
         exports: vec![hle_export!(MFCreateSourceResolver)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local, with_nul};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn allows_local_paths_and_local_file_urls() {
+        for url in [
+            r"C:\game\video.mp4",
+            "file:///C:/game/video.mp4",
+            "file://localhost/C:/game/video.mp4",
+            "file:/C:/game/video.mp4",
+            r"movies\intro.mp4",
+            "file:movies/intro.mp4",
+            r"\\?\C:\game\video.mp4",
+            "file:///C:/game/my%20video.mp4",
+        ] {
+            let result = local(&wide(url)).unwrap_or_else(|e| panic!("{url}: {e:?}"));
+            assert_eq!(result.last(), Some(&0));
+        }
+        assert_eq!(local(&wide("file:movies/intro.mp4")), Ok(with_nul(&wide("file:movies/intro.mp4"))));
+        assert_eq!(local(&wide("file:///C:/game/my%20video.mp4")), local(&wide(r"C:\game\my video.mp4")));
+    }
+
+    #[test]
+    fn rejects_remote_schemes_and_unc_paths() {
+        for (url, scheme, host) in [
+            ("https://example.com/video.mp4", "https", "example.com"),
+            (r"\\server\share\video.mp4", "unc", "server"),
+            ("//server/share/video.mp4", "unc", "server"),
+            (r"\\?\UNC\server\share\video.mp4", "unc", "server"),
+            ("file://server/share/video.mp4", "file", "server"),
+            (r"/\server\share\video.mp4", "unc", "server"),
+            (r"\/server/share/video.mp4", "unc", "server"),
+        ] {
+            assert_eq!(local(&wide(url)), Err((scheme.into(), host.into())), "{url}");
+        }
+    }
+
+    #[test]
+    fn rejects_unc_file_urls() {
+        for url in [
+            "file:////server/share/video.mp4",
+            r"file:\\server\share\video.mp4",
+            "file://localhost//server/share/video.mp4",
+            "file:///%2Fserver/share/video.mp4",
+            "file:///%5Cserver/share/video.mp4",
+            "FiLe://LOCALHOST/%5cserver/share/video.mp4",
+            "file:%2f%5cserver/share/video.mp4",
+            r"file:/\server/share/video.mp4",
+            "file:///%2f%2fserver/share/video.mp4",
+        ] {
+            assert_eq!(local(&wide(url)), Err(("unc".into(), "server".into())), "{url}");
+        }
     }
 }

@@ -2,7 +2,66 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
-use super::{Fallback, with_rect_fallback};
+use super::{Fallback, GraphicsState, with_rect_fallback};
+
+/// A state with one input element per record: `[semantic_index, format,
+/// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
+fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
+    let names: Vec<_> = fields.iter()
+        .map(|f| std::ffi::CString::new(format!("SEM{}", f[0])).unwrap())
+        .collect();
+    let mut graphics = GraphicsState::default();
+    graphics.set_input_layout(names, fields.iter().copied());
+    graphics
+}
+
+const PER_VERTEX: u32 = 0;
+
+#[test]
+fn elements_keeps_the_offsets_of_valid_records() {
+    let graphics = state_with(&[
+        [0, 41, 0, 16, PER_VERTEX, 0],
+        [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+    ]);
+    let elements = graphics.elements();
+    assert_eq!(elements.len(), 2);
+    assert_eq!(elements[0].offset, 16);
+    assert_eq!(elements[1].offset, 20);
+    assert_eq!(elements[0].slot, 0);
+    assert_eq!(elements[1].slot, 0);
+}
+
+#[test]
+fn elements_saturates_the_running_offset_near_u32_max() {
+    let graphics = state_with(&[
+        [0, 41, 0, u32::MAX - 1, PER_VERTEX, 0],
+        [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+        [2, 41, 0, u32::MAX, PER_VERTEX, 0],
+    ]);
+    let elements = graphics.elements();
+    assert_eq!(elements.len(), 3);
+    assert_eq!(elements[0].offset, u32::MAX - 1);
+    assert_eq!(elements[1].offset, u32::MAX);
+    assert_eq!(elements[2].offset, u32::MAX);
+}
+
+#[test]
+fn elements_saturation_is_local_to_each_slot_and_explicit_offsets_reset_it() {
+    let graphics = state_with(&[
+        [0, 41, 0, u32::MAX - 1, PER_VERTEX, 0],
+        [1, 41, 31, 8, 1, 1],
+        [2, 41, 0, u32::MAX, PER_VERTEX, 0],
+        [3, 41, 31, u32::MAX, 1, 1],
+        [4, 41, 0, 12, PER_VERTEX, 0],
+        [5, 41, 0, u32::MAX, PER_VERTEX, 0],
+    ]);
+    let elements = graphics.elements();
+    let offsets: Vec<_> = elements.iter().map(|e| e.offset).collect();
+    assert_eq!(offsets, [u32::MAX - 1, 8, u32::MAX, 12, 12, 16]);
+    assert_eq!(elements[3].slot, 31);
+    assert!(elements[3].per_instance);
+    assert!(!elements[5].per_instance);
+}
 
 /// What a creation does: made, refused by the host, or passed over
 /// because its blob is on disk (`super::super::blobs::unless_on_disk`).

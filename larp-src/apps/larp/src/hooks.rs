@@ -103,6 +103,77 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Validate mapped code and writable data before installing the hash-specific hook.
+fn spatial_audio_preflight(info: &larp_pe::ImageInfo, spec: &larp_game::hooks::SpatialAudioInit,
+    matches: impl FnOnce(usize, &[u8]) -> bool) -> bool {
+    let span = |rva: usize, len: usize, required: u32, forbidden: u32| {
+        let Some(end) = rva.checked_add(len) else { return false };
+        len != 0 && end <= info.size_of_image as usize && info.sections.iter().any(|s| {
+            let start = s.rva as usize;
+            let size = if s.virtual_size == 0 { s.file_size } else { s.virtual_size };
+            rva >= start && start.checked_add(size as usize).is_some_and(|limit| end <= limit)
+                && s.characteristics & required == required && s.characteristics & forbidden == 0
+        })
+    };
+    let f = &spec.init;
+    (5..=19).contains(&f.entry.len()) && f.rip_relative.is_empty()
+        && span(f.rva, f.entry.len(), 0x6000_0000, 0)
+        && span(spec.force_stereo_rva, 1, 0xC000_0000, 0x2000_0000)
+        && matches(f.rva, f.entry)
+}
+
+/// Diagnose a failed spatial initializer and retry viable render endpoints.
+/// Leave the original path and AudioMixUnlock in place. Call before title threads run.
+pub fn spatial_audio_init(blake3_hex: &str, image: &larp_loader::LoadedImage) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    let base = image.base();
+    if !spatial_audio_preflight(image.info(), spec, |rva, old| {
+        // SAFETY: the preflight validates the mapped readable code span.
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, old.len()) == old }
+    }) {
+        tracing::warn!("hook: spatial audio fallback signature or section mismatch; not installed");
+        return;
+    }
+    // SAFETY: hash and mapped spans checked above; no title threads run yet.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::debug!("hook: spatial audio initializer hooked for COM diagnostics and endpoint fallback"),
+        Err(e) => tracing::warn!("hook: spatial audio initializer not hooked: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod spatial_audio_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires the user's original title image; read-only, never executes it"]
+    fn spatial_audio_actual_title_preflight() {
+        let bytes = std::fs::read(std::env::var_os("HYBRID_WEATHER_TEST_EXE").expect("original title path")).unwrap();
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let spec = larp_game::hooks::hooks(&hash).and_then(|h| h.spatial_audio_init).expect("unsupported original title");
+        let info = larp_pe::ImageInfo::parse(&bytes).unwrap();
+        let matches = |rva: usize, old: &[u8]| {
+            info.sections.iter().any(|s| {
+                let Some(delta) = rva.checked_sub(s.rva as usize) else { return false };
+                if !delta.checked_add(old.len()).is_some_and(|end| end <= s.file_size as usize) { return false; }
+                let Some(offset) = (s.file_offset as usize).checked_add(delta) else { return false };
+                offset.checked_add(old.len()).and_then(|end| bytes.get(offset..end)) == Some(old)
+            })
+        };
+        assert!(spatial_audio_preflight(&info, &spec, matches));
+        assert!(!spatial_audio_preflight(&info, &spec, |_, _| false));
+        let mut bad = spec;
+        bad.force_stereo_rva = spec.init.rva;
+        assert!(!spatial_audio_preflight(&info, &bad, matches));
+        bad.force_stereo_rva = info.size_of_image as usize;
+        assert!(!spatial_audio_preflight(&info, &bad, matches));
+        println!("SPATIAL_AUDIO_PREFLIGHT: {hash}; original prologue and writable stereo flag section verified");
+    }
+}
+
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes

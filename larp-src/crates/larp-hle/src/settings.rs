@@ -726,7 +726,7 @@ pub fn load(path: PathBuf) {
     #[cfg(windows)]
     {
         larp_gpu::on_presenter_message(Some(
-            crate::modules::gameinput::mouse::handle_window_message,
+            crate::modules::lifecycle::presenter_window_message,
         ));
     }
 }
@@ -1206,6 +1206,30 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "exercises process-wide renderer settings; run in its own test process"]
+    fn f10_scales_roundtrip_and_render_size() {
+        let s = SETTINGS.iter().find(|s| s.target == Target::UpscalerScale).unwrap();
+        let mut ini = file::File::parse("[picture]\nupscaler_mode = ultra quality\n");
+        for (label, size) in [
+            ("0.75", (1440, 816)), ("0.80", (1536, 864)),
+            ("0.85", (1632, 912)), ("0.90", (1728, 976)),
+            ("ultra quality", (1472, 832)),
+        ] {
+            let pick = parse(s, label).unwrap().unwrap();
+            let choice = &s.choices[pick];
+            ini.set(s.key, choice.text, s.page);
+            let loaded = file::File::parse(&ini.text());
+            let value = loaded.entries().find(|entry| entry.key == s.key).unwrap().value;
+            let selected = parse(s, value).unwrap().unwrap();
+            assert_eq!(selected, pick);
+            super::ours(s.target, Some(s.choices[selected].value));
+            larp_gpu::dlss::resetting();
+            let actual = larp_gpu::dlss::render_size(1920, 1080);
+            println!("{label}: {actual:?}");
+            assert_eq!(actual, size);
+        }
+    }
     /// `upscaler_mode` read from a variable of its own, so no other test
     /// or the user's environment can race it.
     fn scale_from_env(value: &str) -> Option<(String, f64)> {

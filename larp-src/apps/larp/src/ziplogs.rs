@@ -1,5 +1,5 @@
 //! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
-//! with common profile paths redacted in text entries.
+//! with the user's own profile and common profile paths redacted in text entries.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -94,6 +94,184 @@ mod redaction_tests {
     }
 }
 
+/// Components of the profile path supplied by Windows; a lone name or a
+/// drive root is not enough to identify a profile directory.
+fn profile_components(profile: &str) -> Option<Vec<&str>> {
+    let parts: Vec<&str> = profile
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    (parts.len() >= 2).then_some(parts)
+}
+
+fn component_end(text: &str, component: &str) -> Option<usize> {
+    let mut rest = text.char_indices();
+    let mut end = 0;
+    for wanted in component.chars() {
+        let (at, found) = rest.next()?;
+        if !found.to_lowercase().eq(wanted.to_lowercase()) {
+            return None;
+        }
+        end = at + found.len_utf8();
+    }
+    Some(end)
+}
+
+fn ends_component(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some('.') => chars.next().is_none_or(char::is_whitespace),
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(c, '/' | '\\' | '"' | '\'' | '\0' | ':' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '|' | '?' | '*')
+        }
+    }
+}
+
+/// Port of upstream #3202: match the whole profile path, allowing case,
+/// mixed separators and doubled separators in escaped text. Replace only
+/// the final component; unrelated names and surrounding diagnostics remain.
+fn redact_profile(input: &str, profile: &str) -> String {
+    let Some(parts) = profile_components(profile) else {
+        return input.to_owned();
+    };
+    let sep = ['/', '\\'];
+    let mut out = String::with_capacity(input.len());
+    let mut copied = 0;
+    for (start, _) in input.char_indices() {
+        if start < copied || input[..start].ends_with(char::is_alphanumeric) {
+            continue;
+        }
+        let mut at = start;
+        let mut name = start;
+        let mut matched = true;
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                let after = input[at..].trim_start_matches(sep);
+                if after.len() == input.len() - at {
+                    matched = false;
+                    break;
+                }
+                at = input.len() - after.len();
+            }
+            name = at;
+            match component_end(&input[at..], part) {
+                Some(len) => at += len,
+                None => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched && ends_component(&input[at..]) {
+            out.push_str(&input[copied..name]);
+            out.push_str("<user>");
+            copied = at;
+        }
+    }
+    out.push_str(&input[copied..]);
+    out
+}
+
+fn own_profile() -> Option<&'static str> {
+    static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PROFILE
+        .get_or_init(|| std::env::var("USERPROFILE").ok().filter(|p| !p.trim().is_empty()))
+        .as_deref()
+}
+
+fn redact(input: &str, profile: Option<&str>) -> String {
+    match profile {
+        Some(profile) => sanitize_text(&redact_profile(input, profile)),
+        None => sanitize_text(input),
+    }
+}
+
+#[cfg(test)]
+mod profile_redaction_tests {
+    use super::{redact, redact_profile};
+
+    #[test]
+    fn a_profile_outside_users_is_redacted_by_its_exact_path() {
+        let profile = r"D:\Profiles\Alice";
+        for (input, expected) in [
+            (r"cache D:\Profiles\Alice\AppData\Local\larp", r"cache D:\Profiles\<user>\AppData\Local\larp"),
+            (r"d:/profiles/ALICE/x", r"d:/profiles/<user>/x"),
+            (r#"{"path":"D:\\Profiles\\Alice\\file"}"#, r#"{"path":"D:\\Profiles\\<user>\\file"}"#),
+            ("folder=D:\\Profiles\\Alice\r\nnext", "folder=D:\\Profiles\\<user>\r\nnext"),
+            (r"D:\Profiles\Alice: access denied", r"D:\Profiles\<user>: access denied"),
+            (r"D:\Profiles\Alice", r"D:\Profiles\<user>"),
+            (r"a D:\Profiles\Alice\x b D:/Profiles/Alice/y", r"a D:\Profiles\<user>\x b D:/Profiles/<user>/y"),
+            (r"left D:\Profiles\Alice.", r"left D:\Profiles\<user>."),
+        ] {
+            assert_eq!(redact_profile(input, profile), expected);
+            assert_eq!(redact_profile(expected, profile), expected);
+            assert_eq!(redact(input, Some(profile)), expected);
+        }
+    }
+
+    #[test]
+    fn a_longer_name_that_starts_alike_is_left_alone() {
+        let profile = r"D:\Profiles\Alice";
+        for input in [
+            r"D:\Profiles\Alice2\file", r"D:\Profiles\Alice.bak\file",
+            r"D:\Profiles\Alice_old", r"D:\Profiles\Alicia\file",
+            r"XD:\Profiles\Alice\file", r"D:\Profiles2\Alice\file",
+            r"D:\Profiles", r"Alice opened D:\Profiles", "",
+        ] {
+            assert_eq!(redact_profile(input, profile), input, "{input}");
+        }
+    }
+
+    #[test]
+    fn short_and_unicode_names_and_other_drives_are_redacted() {
+        assert_eq!(redact_profile(r"E:\P\A\log", r"E:\P\A"), r"E:\P\<user>\log");
+        assert_eq!(redact_profile(r"E:\P\AB\log", r"E:\P\A"), r"E:\P\AB\log");
+        assert_eq!(redact_profile(r"x:\хранилище\ЖЕНЯ\play.log", r"X:\Хранилище\Женя"), r"x:\хранилище\<user>\play.log");
+        assert_eq!(redact_profile(r"\\server\share\Tést-user\cache", r"\\server\share\Tést-user"), r"\\server\share\<user>\cache");
+    }
+
+    #[test]
+    fn a_profile_with_no_folder_above_it_redacts_nothing() {
+        for profile in ["", "Alice", r"D:\", "/"] {
+            assert_eq!(redact_profile(r"D:\ Alice D:\Alice", profile), r"D:\ Alice D:\Alice");
+        }
+    }
+
+    #[test]
+    fn the_exact_path_and_the_common_folders_are_both_redacted() {
+        let line = r"C:\Users\Bob\x and D:\Profiles\Alice\y";
+        assert_eq!(redact(line, Some(r"D:\Profiles\Alice")), r"C:\Users\<user>\x and D:\Profiles\<user>\y");
+        assert_eq!(redact(line, None), r"C:\Users\<user>\x and D:\Profiles\Alice\y");
+        assert_eq!(redact(r"C:\Users\Alice\x", Some(r"C:\Users\Alice")), r"C:\Users\<user>\x");
+    }
+
+    #[test]
+    fn custom_profile_redaction_reaches_the_zip_without_changing_source_bytes() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("larp-profile-zip-{}", std::process::id()));
+        fs::create_dir(&dir).expect("fresh scratch directory");
+        let path = dir.join("play.log");
+        let original = r"INFO D:\Profiles\Alice\game C:\Users\Bob\cache";
+        let bytes: Vec<u8> = [0xFF, 0xFE].into_iter()
+            .chain(original.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        fs::write(&path, &bytes).unwrap();
+        let mut entries = Vec::new();
+        super::add_text_file_with_profile(&mut entries, "logs/play.log".into(), &path, Some(r"D:\Profiles\Alice"));
+        let dest = dir.join("redacted.zip");
+        super::write_zip(&dest, &entries).unwrap();
+        let zip = fs::read(&dest).unwrap();
+        let unchanged = fs::read(&path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let expected = r"INFO D:\Profiles\<user>\game C:\Users\<user>\cache".as_bytes();
+        assert_eq!(entries, vec![("logs/play.log".to_owned(), expected.to_vec())]);
+        assert_eq!(unchanged, bytes);
+        assert!(zip.windows(expected.len()).any(|w| w == expected));
+        assert!(!zip.windows(5).any(|w| w == b"Alice"));
+    }
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -132,11 +310,15 @@ fn decode_text(bytes: &[u8]) -> String {
 }
 
 /// Adds the file at `path`, decoded ([`decode_text`]) and redacted
-/// ([`sanitize_text`]), to `entries` as `zip_name`; a file that cannot be
+/// ([`redact`]), to `entries` as `zip_name`; a file that cannot be
 /// read is left out.
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+    add_text_file_with_profile(entries, zip_name, path, own_profile());
+}
+
+fn add_text_file_with_profile(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path, profile: Option<&str>) {
     if let Ok(bytes) = fs::read(path) {
-        let clean = sanitize_text(&decode_text(&bytes));
+        let clean = redact(&decode_text(&bytes), profile);
         entries.push((zip_name, clean.into_bytes()));
     }
 }

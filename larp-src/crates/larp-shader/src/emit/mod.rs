@@ -187,7 +187,8 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it; 128 loop-invariant motion (HOIST).
+///   `127` selects the previous complete mask; `255` selects all passes.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -1223,4 +1224,17 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn hoist_mask_configuration() {
+    assert_eq!(parse_shader_opt(None), 255);
+    assert_eq!(parse_shader_opt(Some("invalid")), 255);
+    assert_eq!(parse_shader_opt(Some("127")), 127);
+    assert_eq!(parse_shader_opt(Some("0x7f")), 127);
+    assert_eq!(parse_shader_opt(Some("255")), 255);
+    assert_eq!(parse_shader_opt(Some("0xff")), 255);
+    assert_eq!(parse_shader_opt(Some("128")), 128);
+    assert_eq!(parse_shader_opt(Some("0")), 0);
 }

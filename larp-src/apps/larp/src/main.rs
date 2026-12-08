@@ -20,7 +20,9 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod tintfix;
 mod translate;
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -316,6 +318,10 @@ mod tests {
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
         assert_eq!(parse_budget_mb("1").unwrap(), 1);
         assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
+        for value in ["2500", "2800", "3200"] {
+            assert_eq!(parse_budget_mb(value).unwrap(), value.parse::<u64>().unwrap());
+            assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--stream-budget", value]).is_ok());
+        }
         assert!(parse_budget_mb("0").is_err());
         assert!(parse_budget_mb("1048577").is_err());
         assert!(parse_budget_mb("18446744073709551615").is_err());

@@ -231,8 +231,16 @@ fn lower_budget() {
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let (system, process) = crate::cardmem::stream_start_budgets().unwrap_or((0, 0));
     let asked = auto_stream_budget(asked, process, physical);
+    tracing::info!(
+        adapter_bytes = physical,
+        system_budget_bytes = system,
+        launch_limited_budget_bytes = process,
+        requested_stream_bytes = asked,
+        source,
+        "streamed memory: startup budget decision (temporary pressure ceiling excluded)"
+    );
     if asked == 0 {
         return;
     }
@@ -1283,6 +1291,13 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        assert_eq!(auto_stream_budget(0, 0, 8 << 30), 0);
+        // Do not force a donor floor above one third of a constrained budget.
+        assert_eq!(auto_stream_budget(0, 3 << 30, 8 << 30), 1 << 30);
+        // The explicit 8 GB test steps keep their exact values and precedence.
+        for mb in [2500, 2800, 3200] {
+            assert_eq!(auto_stream_budget(mb * MIB, 6 << 30, 8 << 30), mb * MIB);
+        }
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

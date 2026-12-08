@@ -63,7 +63,41 @@ unsafe extern "C" {
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+const BLOCK: u64 = 64 << 20;
+const BLOCK_LOW_VRAM: u64 = 32 << 20;
+
+/// DelusionFix v1.7.0 / larp #2073: opt-in block size, leaving the existing
+/// Hybrid best-fit allocator and its FFI untouched. Default remains 64 MiB.
+fn block_for(asked: Option<&str>, budget: Option<u64>) -> u64 {
+    match asked.map(str::trim) {
+        Some(a) if a.eq_ignore_ascii_case("auto") => {
+            if budget.is_some_and(|b| b != 0 && b <= 8 << 30) { BLOCK_LOW_VRAM } else { BLOCK }
+        }
+        Some(a) => match a.parse::<u64>() {
+            Ok(mb) if (8..=256).contains(&mb) => mb << 20,
+            _ => BLOCK,
+        },
+        None => BLOCK,
+    }
+}
+
+static ACTIVE_BLOCK: OnceLock<u64> = OnceLock::new();
+
+/// Choose once for all three D3D12MA texture pools.
+fn block_size() -> u64 {
+    *ACTIVE_BLOCK.get_or_init(|| {
+        let asked = std::env::var("LARP_TEX_BLOCK_MB").ok();
+        let budget = if asked.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("auto")) {
+            crate::cardmem::figures().map(|f| f.budget)
+        } else { None };
+        block_for(asked.as_deref(), budget)
+    })
+}
+
+/// A reporting call must not select the size before the allocator is made.
+pub(crate) fn block_now() -> u64 {
+    ACTIVE_BLOCK.get().copied().unwrap_or(BLOCK)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +119,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block_size(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +128,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        block_now() >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +154,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block_size());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -188,4 +222,25 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::{BLOCK, BLOCK_LOW_VRAM, block_for};
+
+    #[test]
+    fn the_heap_size_is_the_default_unless_asked() {
+        assert_eq!(block_for(None, Some(6 << 30)), BLOCK);
+        assert_eq!(block_for(Some("auto"), Some(8 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(block_for(Some(" AUTO "), Some(6 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(block_for(Some("auto"), Some((8 << 30) + 1)), BLOCK);
+        assert_eq!(block_for(Some("auto"), Some(0)), BLOCK);
+        assert_eq!(block_for(Some("auto"), None), BLOCK);
+        assert_eq!(block_for(Some("32"), Some(16 << 30)), 32 << 20);
+        assert_eq!(block_for(Some("8"), None), 8 << 20);
+        assert_eq!(block_for(Some("256"), None), 256 << 20);
+        for bad in ["4", "257", "0", "", "lots", "-32"] {
+            assert_eq!(block_for(Some(bad), Some(6 << 30)), BLOCK, "{bad:?}");
+        }
+    }
 }

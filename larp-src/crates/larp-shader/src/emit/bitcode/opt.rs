@@ -37,6 +37,10 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`HOIST`]: move invariant operations from a natural loop header to
+//!   its unique unconditional preheader. Lane-dependent operations, mutable
+//!   reads and loop-carried operands are not moved.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -66,8 +70,10 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Loop-invariant code motion.
+pub const HOIST: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -471,9 +477,124 @@ impl Module {
                 }
             }
         }
+        if passes & HOIST != 0 {
+            // Repeat for nested loops, as in Swizz. CFG is unchanged.
+            for _ in 0..4 {
+                if !self.hoist(passes) {
+                    break;
+                }
+            }
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Swizz (784d9445), adapted to the indexed fixed-read classifier.
+    /// Group all back edges of a header, reject irreducible loops and only
+    /// move from a header that is entered through an unconditional preheader.
+    fn hoist(&mut self, passes: u32) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let fixed = self.fixed_funcs();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        // Dominator-tree intervals make every dominance query O(1), even
+        // in very long straight-line shaders. Unreached blocks stay invalid.
+        let mut enter = vec![usize::MAX; n];
+        let mut leave = vec![0; n];
+        let mut clock = 0;
+        let mut walk = vec![(0usize, false)];
+        while let Some((b, exiting)) = walk.pop() {
+            if exiting {
+                leave[b] = clock;
+            } else {
+                enter[b] = clock;
+                clock += 1;
+                walk.push((b, true));
+                walk.extend(tree.children[b].iter().rev().map(|&k| (k, false)));
+            }
+        }
+        let dominates = |a: usize, b: usize| -> bool {
+            enter[a] <= enter[b] && enter[b] < leave[a]
+        };
+        let every = passes & FIXED != 0 && !self.stores_to_buffers();
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in blk.phis.iter().chain(&blk.body) { block_of[i as usize] = b; }
+        }
+        let mut moved = false;
+        for &h in &tree.order {
+            if h == 0 { continue; }
+            let mut stack: Vec<_> = tree.preds[h].iter().copied()
+                .filter(|&b| dominates(h, b)).collect();
+            if stack.is_empty() { continue; }
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut natural = true;
+            while let Some(b) = stack.pop() {
+                if body[b] { continue; }
+                if !dominates(h, b) { natural = false; break; }
+                body[b] = true;
+                stack.extend(tree.preds[b].iter().copied());
+            }
+            if !natural { continue; }
+            let mut outside = tree.preds[h].iter().copied().filter(|&p| !body[p]);
+            let Some(pre) = outside.next() else { continue };
+            if outside.any(|p| p != pre) { continue; }
+            // Do not speculate past a conditional branch, even if both
+            // edges happen to name this header. No CFG/phi surgery needed.
+            if !matches!(self.blocks[pre].term, Some(Term::Br(dst)) if dst == h) {
+                continue;
+            }
+            let mut keep = Vec::with_capacity(self.blocks[h].body.len());
+            let mut lift = Vec::new();
+            for &i in &self.blocks[h].body {
+                let class = self.class(&effects, i);
+                // Restrict calls beyond the general CSE classifier: wave,
+                // quad, derivatives and unknown ReadNone intrinsics may
+                // depend on execution context rather than just operands.
+                let call_safe = match &self.insts[i as usize].op {
+                    Op::Call(f, args) if class == Effect::Pure => {
+                        let name = self.funcs[*f as usize].name.strip_prefix("dx.op.")
+                            .unwrap_or(&self.funcs[*f as usize].name);
+                        name.starts_with("createHandle") || name.starts_with("annotateHandle")
+                            || name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions")
+                            || ((name.starts_with("unary.") || name.starts_with("binary.")
+                                || name.starts_with("tertiary."))
+                                && args.first().and_then(|&v| self.int_k(v))
+                                    .is_some_and(|(_, opcode)| (6..=52).contains(&opcode)))
+                    }
+                    _ => true,
+                };
+                let mut invariant = call_safe && (class == Effect::Pure
+                    || (class == Effect::Reads && self.fixed_read(i, every, &fixed)));
+                if invariant {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(a) = v {
+                            let at = block_of[a as usize];
+                            if at == usize::MAX || body[at] || !dominates(at, pre) {
+                                invariant = false;
+                            }
+                        }
+                    });
+                }
+                if invariant {
+                    block_of[i as usize] = pre;
+                    lift.push(i);
+                } else {
+                    keep.push(i);
+                }
+            }
+            if !lift.is_empty() {
+                moved = true;
+                self.blocks[h].body = keep;
+                self.blocks[pre].body.extend(lift);
+            }
+        }
+        moved
     }
 
     /// Per function: what a call of it does.
@@ -1457,6 +1578,135 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    // A real DXIL compute shader: a thread-dependent invariant product,
+    // an induction phi and an accumulator feeding a UAV store.
+    fn hoist_shader() -> (crate::emit::shader::Shader, usize, V, V) {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let pre = s.entry;
+        let header = s.m.new_block();
+        let exit = s.m.new_block();
+        let handle = s.root_uav_handle(0);
+        let x = s.m.i32(0);
+        let tid = s.op(pre, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[x]);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let four = s.m.i32(4);
+        let seven = s.m.i32(7);
+        let phi = s.m.phi(header, s.t.i32);
+        let sum = s.m.phi(header, s.t.i32);
+        let invariant = s.m.bin(header, Bin::Mul, tid, seven);
+        let next = s.m.bin(header, Bin::Add, phi, one);
+        let accum = s.m.bin(header, Bin::Add, sum, invariant);
+        let more = s.m.cmp(header, pred::IULT, next, four);
+        s.m.set_phi(phi, vec![(zero, pre), (next, header)]);
+        s.m.set_phi(sum, vec![(zero, pre), (accum, header)]);
+        s.m.terminate(pre, Term::Br(header));
+        s.m.terminate(header, Term::CondBr(more, header, exit));
+        let sixteen = s.m.i32(16);
+        let offset = s.m.bin(exit, Bin::Mul, tid, sixteen);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(15);
+        s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140,
+            &[handle, offset, undef, accum, accum, accum, accum, mask, four]);
+        s.m.terminate(exit, Term::Ret);
+        (s, header, invariant, next)
+    }
+
+    #[test]
+    fn hoist_moves_invariants_not_induction_values_and_changes_emitted_dxil() {
+        let (mut s, header, V::Inst(invariant), V::Inst(next)) = hoist_shader() else { panic!("fixture") };
+        assert_eq!(ALL, 255);
+        assert_eq!(ALL & !HOIST, 127);
+        assert!(s.m.hoist(ALL));
+        assert!(s.m.blocks[s.entry].body.contains(&invariant));
+        assert!(!s.m.blocks[header].body.contains(&invariant));
+        assert!(s.m.blocks[header].body.contains(&next));
+        assert!(!s.m.hoist(ALL));
+        let off = hoist_shader().0.finish_with_passes(127);
+        let on = hoist_shader().0.finish_with_passes(255);
+        assert!(off.starts_with(b"DXBC") && on.starts_with(b"DXBC"));
+        assert_ne!(off, on, "HOIST must change the actual emitted shader");
+        assert_eq!(on, hoist_shader().0.finish_with_passes(255));
+        println!("HOIST_DXIL_127={} HOIST_DXIL_255={}", blake3::hash(&off), blake3::hash(&on));
+        if let Some(dir) = std::env::var_os("LARP_HOIST_TEST_FIXTURES") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mask = crate::emit::shader_opt();
+            let actual = hoist_shader().0.finish();
+            assert_eq!(actual, if mask == 127 { off.clone() } else { on.clone() });
+            assert!(matches!(mask, 127 | 255));
+            std::fs::write(dir.join("127.dxil"), off).unwrap();
+            std::fs::write(dir.join("255.dxil"), on).unwrap();
+        }
+    }
+
+    #[test]
+    fn hoist_refuses_a_conditional_preheader_and_lane_calls() {
+        let (mut s, header, V::Inst(invariant), _) = hoist_shader() else { panic!("fixture") };
+        let cond = s.m.bool(true);
+        s.m.terminate(s.entry, Term::CondBr(cond, header, header + 1));
+        assert!(!s.m.hoist(ALL));
+        assert!(s.m.blocks[header].body.contains(&invariant));
+        s.m.terminate(s.entry, Term::Br(header));
+        let arg = s.m.i32(1);
+        let V::Inst(wave) = s.op(header, "waveReadLaneFirst.i32", Attr::ReadNone,
+            s.t.i32, 118, &[arg]) else { panic!("fixture") };
+        assert!(s.m.hoist(ALL));
+        assert!(s.m.blocks[header].body.contains(&wave));
+    }
+
+    #[test]
+    fn hoist_fixed_table_reads_but_not_mutable_buffer_reads() {
+        let mut m = build_random_module(1);
+        // b_loop == 4; the fixture stores to a UAV in its exit, but its
+        // SLOT_TABLES SRV is immutable. The header's load is eligible.
+        let header = 4;
+        let pre = 3;
+        let ff = m.fixed_funcs();
+        assert!(m.stores_to_buffers());
+        let fixed = m.blocks[header].body.iter().copied()
+            .find(|&i| m.fixed_read(i, false, &ff)).expect("fixed table load");
+        // An ordinary root SRV must not be lifted when the shader writes.
+        let (mut shader, h, _, _) = hoist_shader();
+        let srv = shader.root_srv_handle(1);
+        let offset = shader.m.i32(0);
+        let undef = shader.m.undef(shader.t.i32);
+        let mask = shader.m.i8(15);
+        let four = shader.m.i32(4);
+        let V::Inst(read) = shader.op(h, "rawBufferLoad.f32", Attr::ReadOnly,
+            shader.t.res_ret, 139, &[srv, offset, undef, mask, four]) else { panic!("fixture") };
+        assert!(shader.m.stores_to_buffers());
+        assert!(shader.m.hoist(ALL));
+        assert!(shader.m.blocks[h].body.contains(&read));
+        assert!(m.hoist(ALL));
+        assert!(m.blocks[pre].body.contains(&fixed));
+        assert!(!m.blocks[header].body.contains(&fixed));
+    }
+
+    #[test]
+    fn hoist_groups_multiple_backedges() {
+        let (mut s, header, V::Inst(invariant), _) = hoist_shader() else { panic!("fixture") };
+        let exit = header + 1;
+        let latch_a = s.m.new_block();
+        let latch_b = s.m.new_block();
+        let cond = s.m.bool(true);
+        // This CFG-only fixture adds two latches; update the phi predecessor
+        // labels to the new latches before testing the motion.
+        s.m.terminate(header, Term::CondBr(cond, latch_a, latch_b));
+        s.m.terminate(latch_a, Term::CondBr(cond, header, exit));
+        s.m.terminate(latch_b, Term::Br(header));
+        for &i in &s.m.blocks[header].phis.clone() {
+            let Op::Phi(incoming) = &mut s.m.insts[i as usize].op else { panic!("phi") };
+            let value = incoming[1].0;
+            incoming[1].1 = latch_a;
+            incoming.push((value, latch_b));
+        }
+        assert!(s.m.hoist(ALL));
+        assert!(s.m.blocks[s.entry].body.contains(&invariant));
+        assert!(!s.m.blocks[header].body.contains(&invariant));
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {

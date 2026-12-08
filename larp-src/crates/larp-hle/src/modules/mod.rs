@@ -18,6 +18,7 @@ pub mod dstorage;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
+pub(crate) mod float_mode;
 pub mod lifecycle;
 pub mod media;
 pub mod net;

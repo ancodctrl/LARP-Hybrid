@@ -93,6 +93,10 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    // Exact native buffer descriptor shape, recorded only when sweeping is
+    // enabled. Zero means no proven sweepable descriptor at this slot.
+    sweep_shapes: Box<[std::sync::atomic::AtomicU64]>,
+    sweep_state: Mutex<super::kept_sweep::State>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -546,6 +550,10 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            sweep_shapes: if !sampler && super::kept_sweep::on() {
+                (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect()
+            } else { Box::new([]) },
+            sweep_state: Mutex::default(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1268,6 +1276,108 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Sample an explicit buffer view under the same stripe as its making.
+    /// All locks are try-locks; a contended or poisoned slot is skipped. The
+    /// current view table is inspected while the stripe is held, not via a
+    /// generation snapshot from an earlier list or submission.
+    pub(super) fn audit_kept_slot(&self, index: u32) -> super::kept_audit::Sample {
+        use super::kept_audit::{Sample, invalidated, table_key};
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || index >= self.count {
+            return Sample::Skip;
+        }
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        let marked = || self.is_buffer.get(word).is_some_and(|w| w.load(Relaxed) & bit != 0);
+        if !marked() || table_key(self.made[index as usize].load(Relaxed)).is_none() {
+            return Sample::Skip;
+        }
+        let Ok(_stripe) = self.made_locks[self.stripes.at(index)].0.try_lock() else {
+            return Sample::Busy;
+        };
+        let made = self.made[index as usize].load(Relaxed);
+        let Some((entry, _)) = table_key(made).filter(|_| marked()) else {
+            return Sample::Checked;
+        };
+        let Ok(views) = super::VIEWS.try_lock() else { return Sample::Busy };
+        if !invalidated(made, views.list.get(entry).map(|(_, generation)| *generation)) {
+            return Sample::Checked;
+        }
+        drop(views);
+        let Some(slot) = self.kept.get(index as usize) else { return Sample::Checked };
+        let Ok(kept) = slot.try_lock() else { return Sample::Busy };
+        let Some(resource) = kept.as_ref() else { return Sample::Checked };
+        // SAFETY: the kept lock holds a live COM resource for the query.
+        let desc = unsafe { resource.GetDesc() };
+        if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            Sample::PinnedBuffer(desc.Width)
+        } else {
+            Sample::Checked
+        }
+    }
+
+    /// Actual reclamation, using per-heap candidates so a destroyed/reused
+    /// heap cannot inherit pending work. Registry read lock pins this heap.
+    pub(super) fn sweep_kept(&self, start: u64, step: u64) -> usize {
+        use super::kept_sweep::{Candidate, current_generation};
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sweep_shapes.is_empty() { return 0; }
+        let Ok(mut state) = self.sweep_state.try_lock() else { return 0 };
+        let mut swept = 0;
+        if let Some(stamp) = state.stamp {
+            if !super::stage::sweep_passed(stamp) { return 0; }
+            let pending = std::mem::take(&mut state.pending);
+            state.stamp = None;
+            for candidate in pending {
+                let i = candidate.index as usize;
+                let Ok(_stripe) = self.made_locks[self.stripes.at(candidate.index)].0.try_lock() else { continue };
+                let made = self.made[i].load(Relaxed);
+                let shape = self.sweep_shapes[i].load(Relaxed);
+                if !candidate.matches(made, shape, current_generation(made)) { continue; }
+                let Ok(mut kept) = self.kept[i].try_lock() else { continue };
+                let Some(host) = host() else { continue };
+                // Native shape captured at the original successful write.
+                let Some(old) = super::kept_sweep::reclaim(&host.device, self.cpu(candidate.index), shape, &mut kept) else { continue };
+                crate::shows::wrote(self.cpu(candidate.index), None, "kept sweep null");
+                self.set_shift(candidate.index, 0);
+                self.made[i].store(0, Relaxed);
+                // Do not claim a typed or structured null matches the old
+                // compact null_kind mirror's generic raw-buffer tag.
+                self.null_kind[i].store(NULL_KIND_OTHER, Relaxed);
+                self.sweep_shapes[i].store(0, Relaxed);
+                #[cfg(feature = "diagnostics")]
+                self.set_null_why(candidate.index, 0);
+                drop(kept);
+                self.note_buffer(candidate.index, None);
+                crate::texevents::not_shown(start + u64::from(candidate.index) * step);
+                crate::host::retire(old);
+                swept += 1;
+            }
+        }
+        // Collect exact candidates under their stripe and the current
+        // generation lock, then stamp after the observation, never before.
+        let mut probes = 0;
+        let begun = std::time::Instant::now();
+        for _ in 0..self.count.min(8192) {
+            if probes >= 128 || begun.elapsed() >= std::time::Duration::from_millis(1) { break; }
+            let index = state.cursor;
+            state.cursor = (index + 1) % self.count;
+            let i = index as usize;
+            if self.sweep_shapes[i].load(Relaxed) == 0 { continue; }
+            probes += 1;
+            let Ok(_stripe) = self.made_locks[self.stripes.at(index)].0.try_lock() else { continue };
+            let made = self.made[i].load(Relaxed);
+            let shape = self.sweep_shapes[i].load(Relaxed);
+            if let Some(candidate) = Candidate::new(index, made, shape, current_generation(made)) {
+                state.pending.push(candidate);
+            }
+        }
+        if !state.pending.is_empty() {
+            state.stamp = Some(super::stage::sweep_stamp());
+        }
+        swept
+    }
+
     /// The title slots that hold buffer views.
     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1452,7 +1562,13 @@ impl HostHeap {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let kept = make(view, self.cpu(index));
+        // A stale sampler record in a view heap must never reach CreateSampler.
+        // The null-view path below handles the incompatible record instead.
+        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+            None
+        } else {
+            make(view, self.cpu(index))
+        };
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
@@ -1913,6 +2029,7 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             // With the bytes a raw buffer view begins early by.
+            let mut sweep_shape = 0;
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
@@ -1942,9 +2059,15 @@ impl HostHeap {
                     (Some(_), None) => {}
                 }
                 event.map(|(kept, _)| (kept, 0))
+            } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                None
             } else {
-                make(&view, self.cpu(index))
+                make_recording_shape(&view, self.cpu(index),
+                    self.sweep_shapes.get(index as usize).map(|_| &mut sweep_shape))
             };
+            if let Some(shape) = self.sweep_shapes.get(index as usize) {
+                shape.store(sweep_shape, std::sync::atomic::Ordering::Relaxed);
+            }
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
@@ -2168,6 +2291,14 @@ macro_rules! once {
     }};
 }
 
+/// [`once!`] at debug level for an expected, harmless case.
+macro_rules! once_debug {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::debug!($($arg)*));
+    }};
+}
+
 /// A view description from its words, with the format as the host has it.
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
@@ -2350,9 +2481,8 @@ pub(super) type Kept = Option<ID3D12Resource>;
 /// takes it from the sizes it reports (`larp_shader::emit::SLOT_SHIFTS`,
 /// [`HostHeap::set_shift`]): it reads the view's own bytes, and the ones
 /// before them are outside it. `None` where the bytes do not start on 4 or
-/// are not whole dwords. A view of no elements has no dwords (and is
-/// refused: left null, as the console's descriptor of no records reads
-/// nothing).
+/// are not whole dwords. A view of no elements has no dwords (left null,
+/// as the console's descriptor of no records reads nothing).
 fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64, u32, u32)> {
     if element == 0 {
         return None;
@@ -2838,6 +2968,7 @@ fn buffer_srv(
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    shape: Option<&mut u64>,
 ) -> Option<(Kept, u32)> {
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
@@ -2847,7 +2978,7 @@ fn buffer_srv(
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
+    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at, shape)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
@@ -2921,6 +3052,7 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    shape: Option<&mut u64>,
 ) -> Option<(Option<ID3D12Resource>, u32)> {
     use buffer_null as w;
     let offset = shadow.offset(address);
@@ -3002,6 +3134,21 @@ fn buffer_srv_on(
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    if count == 0 {
+        // Expected empty title view: reads zeros, drops writes. The caller
+        // installs the existing null descriptor. Count the null reason,
+        // not a refusal; don't put expected empty views in left_null's
+        // distinct-view warning set (including diagnostics builds).
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "buffer view: the title's view has no elements, left null"
+        );
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
@@ -3030,7 +3177,10 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    let written = crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if written && let Some(shape) = shape {
+        *shape = super::kept_sweep::shape(false, desc.Format, stride, raw);
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3052,6 +3202,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    shape: Option<&mut u64>,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
     let Some(shadow) = (if copy_memo() {
@@ -3119,6 +3270,21 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
+    if count == 0 {
+        // Expected empty title view: reads zeros, drops writes. The caller
+        // installs the existing null descriptor. Count the null reason,
+        // not a refusal; don't put expected empty views in left_null's
+        // distinct-view warning set (including diagnostics builds).
+        null_buffer(w::NO_ELEMENTS);
+        once_debug!(
+            format = desc.Format.0,
+            first,
+            raw,
+            width,
+            "unordered buffer view: the title's view has no elements, left null"
+        );
+        return None;
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
@@ -3150,6 +3316,9 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
+    if let Some(shape) = shape {
+        *shape = super::kept_sweep::shape(true, desc.Format, stride, raw);
+    }
     Some((Some(shadow.buffer.clone()), shift))
 }
 
@@ -3406,12 +3575,32 @@ fn constant_bytes(size: u32) -> u32 {
     size.min(LARGEST).next_multiple_of(256)
 }
 
+/// A sampler record left in the title's recycled view-heap memory cannot
+/// become a sampler in a CBV/SRV/UAV heap. This is a D3D12 heap-type rule,
+/// not an adapter-specific workaround. Ported from larpcity/larp #3196
+/// (ReVIctory c8e29fa, staticman256). Keep diagnostics bounded.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(seen, place, "a sampler's record in a heap of views: a null view there instead");
+    }
+    true
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, and for a raw buffer view the bytes by which it begins before
 /// the title's view (`raw_window`; 0 for any other view), which the slot's
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_recording_shape(view, at, None)
+}
+
+fn make_recording_shape(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, shape: Option<&mut u64>) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3484,7 +3673,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                buffer_srv(data as u64, len, srv_desc(desc), at, shape)
             } else {
                 None
             }
@@ -3494,7 +3683,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, shape)
                     }
                     _ => None,
                 };
@@ -3602,9 +3791,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                buffer_uav(address, len, uav_desc(words), at, None)
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                buffer_srv(address, len, srv_desc(words), at, None)
             }
         }
     }
@@ -4186,6 +4375,30 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
+        let (first, count, width) = (10891968, 0, 182452224);
+        assert_eq!(raw_window(0, first, count, 4), Some((first, 0, 0)));
+        assert_eq!(elements_inside(first, count, 4, width), 0);
+        assert_eq!(refusal(DXGI_FORMAT_R32_TYPELESS, first, count, true, 4, width), buffer_null::NO_ELEMENTS);
+        assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, width));
+        // Nonempty but past the copy must not be reclassified as empty.
+        assert_eq!(elements_inside(width / 4, 16, 4, width), 16);
+        assert_eq!(refusal(DXGI_FORMAT_R32_TYPELESS, width / 4, 16, true, 4, width), buffer_null::PAST_END);
+        assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, width / 4, 16, 0, true, width));
+        assert_eq!(elements_inside(width / 4 - 1, 16, 4, width), 1);
+        // A nonempty view which can be clipped is still nonempty, even
+        // with the raw-window alignment shift or a structured stride.
+        assert_eq!(raw_window(4, 0, 0, 4), Some((0, 0, 4)));
+        assert_eq!(raw_window(4, 0, 1, 4), Some((0, 2, 4)));
+        for unit in [1, 4, 12, 16, 256] {
+            for first in [0, 1, u64::MAX] {
+                assert_eq!(elements_inside(first, 0, unit, width), 0);
+                assert!(elements_inside(first, 1, unit, width) > 0);
+            }
+        }
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
@@ -5126,5 +5339,49 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn only_sampler_records_are_samplers_in_a_heap_of_views() {
+        assert!(sampler_in_views(&View::Sampler([0; 13]), "test"));
+        assert!(sampler_in_views(&View::ConsoleSampler([0; 27]), "test"));
+        assert!(!sampler_in_views(&View::Constant(0, 256), "test"));
+        assert!(!sampler_in_views(&View::Shader(0, None), "test"));
+        assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
+    }
+
+    /// Run in a fresh process with Graphics Tools installed. Verify both
+    /// routes through real host heaps without intentionally invalid API calls.
+    #[test]
+    #[ignore = "requires D3D12 debug layer; run alone"]
+    fn a_sampler_record_in_a_heap_of_views_makes_no_sampler() {
+        use windows::core::Interface;
+        // SAFETY: this ignored test runs alone, before host initialization.
+        unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
+        let host = host().expect("a D3D12 host");
+        let queue: ID3D12InfoQueue = host.device.cast().expect("D3D12 debug layer active");
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        // Ignore initialization messages, not messages from tested operations.
+        unsafe { queue.ClearStoredMessages() };
+        for (index, view) in [(1, View::Sampler([0; 13])), (2, View::ConsoleSampler([0; 27]))] {
+            assert!(heap.make_held(index, &view).is_none());
+            assert_eq!(unsafe { queue.GetNumStoredMessages() }, 0, "make_held of {view:?}");
+            let mut record = [0u32; 8];
+            let handle = record.as_mut_ptr() as u64;
+            assert!(super::super::write_record(handle, view.clone()));
+            // Distinct title slots force a descriptor write for each caller.
+            for (offset, by) in [By::Write, By::Draw, By::Drain].into_iter().enumerate() {
+                let slot = index * 8 + offset as u32;
+                let read = heap.make_from(slot, handle, by, false);
+                assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");
+                assert_eq!(unsafe { queue.GetNumStoredMessages() }, 0, "make_from by {by:?} of {view:?}");
+                assert!(heap.kept[slot as usize].lock().unwrap().is_none());
+                if let Some(shape) = heap.sweep_shapes.get(slot as usize) {
+                    assert_eq!(shape.load(std::sync::atomic::Ordering::Relaxed), 0);
+                }
+            }
+        }
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        println!("SAMPLER_HEAP_GUARD: 8 native null descriptor writes; D3D12 debug layer active");
     }
 }

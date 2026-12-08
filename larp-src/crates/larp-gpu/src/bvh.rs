@@ -49,30 +49,46 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from all block records; 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let (Some(d1_at), Some(records_at)) = (ib.checked_add(4), ib.checked_add(12)) else {
         return 0;
     };
+    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(d1_at)) else {
+        return 0;
+    };
+    // The format has at most 131071 records (just under 2 MiB).
+    // A cap of 4096 missed index placements in subsequent records.
+    let blocks = (d0 & 0x1FFFF) as usize;
+    let mut records = vec![0u8; blocks * 16];
+    if records.is_empty() || crate::host::read_into(records_at as *const u8, &mut records) {
+        packed_indices_len(d0, d1, &records)
+    } else {
+        // A failed read can be partial; never size a copy from partial records.
+        packed_indices_len(d0, d1, &[])
+    }
+}
+
+/// Length from the packed header and complete block records. If the records
+/// are empty or incomplete, keep the conservative format-maximum placement.
+fn packed_indices_len(d0: u32, d1: u32, records: &[u8]) -> u64 {
     let blocks = u64::from(d0 & 0x1FFFF);
     let triangles = 12 + 16 * blocks;
     let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        for r in records.chunks_exact(16) {
+    let furthest = if blocks != 0 && records.len() == (blocks * 16) as usize {
+        records.chunks_exact(16).map(|r| {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-        }
+            u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF))
+        }).max().unwrap_or(0x1FFFF)
     } else {
-        furthest = 0x1FFFF;
-    }
+        0x1FFFF
+    };
     indices + 2 * furthest + 256 + 4
 }
 
@@ -315,4 +331,53 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod packed_indices_tests {
+    use super::{packed_indices, packed_indices_len};
+
+    fn record(x: u32, y: u32) -> [u8; 16] {
+        let mut r = [0u8; 16];
+        r[..4].copy_from_slice(&x.to_le_bytes());
+        r[4..8].copy_from_slice(&y.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn packed_indices_len_preserved_within_old_cap() {
+        let mut records = vec![0u8; 100 * 16];
+        records[30 * 16..31 * 16].copy_from_slice(&record(0, 0x1234));
+        assert_eq!(packed_indices_len(100, 50, &records), 12 + 16 * 100 + 4 * 50 + 2 * 0x1234 + 260);
+    }
+
+    #[test]
+    fn packed_indices_len_scans_past_4096_records() {
+        let mut records = vec![0u8; 5000 * 16];
+        records[4500 * 16..4501 * 16].copy_from_slice(&record(0, 0xFFFF));
+        assert_eq!(packed_indices_len(5000, 10000, &records), 251342);
+        // Exercise the real header and read_into path against ordinary process memory.
+        let mut buf = Vec::with_capacity(12 + records.len());
+        buf.extend_from_slice(&5000u32.to_le_bytes());
+        buf.extend_from_slice(&10000u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&records);
+        assert_eq!(packed_indices(buf.as_ptr() as u64), 251342);
+    }
+
+    #[test]
+    fn packed_indices_uses_full_width_and_conservative_fallback() {
+        let blocks = 0x1FFFFu32;
+        let mut records = vec![0u8; blocks as usize * 16];
+        let last = records.len() - 16;
+        records[last..].copy_from_slice(&record(0x4000, 0xFFFF));
+        let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(u32::MAX) + 2 * 0x1FFFF + 260;
+        // Header flags outside the low 17 bits must not affect the count.
+        assert_eq!(packed_indices_len(u32::MAX, u32::MAX, &records), expected);
+        assert_eq!(packed_indices_len(blocks, u32::MAX, &records[..last]), expected);
+        assert_eq!(packed_indices_len(blocks, u32::MAX, &[]), expected);
+        assert_eq!(packed_indices_len(0, 0, &[]), 12 + 2 * 0x1FFFF + 260);
+        assert_eq!(packed_indices(0), 0);
+        assert_eq!(packed_indices(u64::MAX), 0);
+    }
 }

@@ -66,6 +66,9 @@ pub mod Win32 {
     }
 }
 
+#[path = "../../../crates/larp-hle/src/modules/float_mode.rs"]
+mod float_mode;
+
 #[path = "../../../crates/larp-hle/src/modules/audio.rs"]
 mod audio;
 

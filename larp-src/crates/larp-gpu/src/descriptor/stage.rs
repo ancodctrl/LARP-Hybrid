@@ -417,6 +417,9 @@ struct Order {
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
 impl Order {
+    fn passed(&self, stamp: u64) -> bool {
+        self.live.first().is_none_or(|&oldest| oldest > stamp)
+    }
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
@@ -429,6 +432,30 @@ impl Order {
         }
         ready
     }
+}
+
+/// Snapshot only after the candidate slots and their invalid generations
+/// have been observed. Never hold this lock while acquiring a slot stripe.
+pub(super) fn sweep_stamp() -> u64 {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).serial
+}
+
+pub(super) fn sweep_passed(stamp: u64) -> bool {
+    ORDER.try_lock().is_ok_and(|order| order.passed(stamp))
+}
+
+#[cfg(test)]
+#[test]
+fn kept_sweep_waits_for_all_older_live_lists() {
+    let mut order = Order { serial: 5, live: BTreeSet::from([2, 5, 6]), ended: VecDeque::new() };
+    assert!(!order.passed(5));
+    order.live.remove(&2);
+    assert!(!order.passed(5));
+    order.live.remove(&5);
+    assert!(order.passed(5));
+    assert!(!order.passed(6));
+    order.live.clear();
+    assert!(order.passed(u64::MAX));
 }
 
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
